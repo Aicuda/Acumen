@@ -51,11 +51,25 @@ sudo IMAGE_PREFIX=192.168.0.5:5000/aicuda IMAGE_TAG=1.2.0 sh install.sh
 | `LS_LANGUAGE_MODEL_URL` | as installed | With `LS_LANGUAGE_MODEL=remote`, the address of the language model service, such as `https://lm.example.com:8771/mcp`. |
 | `LS_LANGUAGE_MODEL_TOKEN` | as installed | With `LS_LANGUAGE_MODEL=remote`, the token the language model service gave this machine. |
 | `LS_LANGUAGE_MODEL_CA` | as installed | With `LS_LANGUAGE_MODEL=remote`, a certificate file (PEM) to trust for the language model service, when no public authority signed its own; `none` removes the one installed. |
+| `START_CONTAINERS` | `yes` | `no`: pull the images and write `compose.yaml`, but stop and start no container. See [Writing compose.yaml without starting the containers](#writing-composeyaml-without-starting-the-containers). |
 | `OEM` | empty | OEM build to install. See [OEM installation](#oem-installation). |
 | `PRODUCT_HOME` | `/opt/aicuda/acumen` | Host directory for configuration, data, logs and the generated `compose.yaml`. |
 | `PRODUCT_NAME` | `acumen` | Prefix of the image names and the container names. |
 | `MS_HOST`, `AS_HOST`, `SS_HOST` | this machine | Address of the machine running acumen-ms, acumen-as or acumen-ss. |
 | `TIMESCALEDB_IMAGE` | set in the acumen-ms compose file | TimescaleDB image. |
+
+### Writing compose.yaml without starting the containers
+
+With `START_CONTAINERS=no` the installer does everything up to `compose.yaml`, then stops: it pulls the images, writes `compose.yaml` in `PRODUCT_HOME`, and neither stops the running containers nor starts the new ones. Use it to check or change `compose.yaml` first, or to choose when the upgrade happens. The running installation, if any, runs on as it is until you start the new one:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/install.sh | sudo IMAGE_TAG=1.2.0 START_CONTAINERS=no sh
+cd /opt/aicuda/acumen
+sudo docker compose down --remove-orphans
+sudo docker compose up -d
+```
+
+With a local language model, the installer does not pull the model into Ollama either, since that needs Ollama running: after starting the containers, run the `ollama pull` command the installer prints.
 
 ## Installing the LLM service
 

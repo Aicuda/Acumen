@@ -96,6 +96,19 @@ yes_or_no() {
     esac
 }
 
+# START_CONTAINERS=no pulls the images and writes compose.yaml, but stops and starts no
+# container: the running installation, if any, runs on as it is until it is started by hand.
+if [ -n "$START_CONTAINERS" ]; then
+    START_ANSWER=$(yes_or_no "$START_CONTAINERS")
+    if [ -z "$START_ANSWER" ]; then
+        echo "START_CONTAINERS must be yes or no, not '${START_CONTAINERS}'." >&2
+        exit 1
+    fi
+    START_CONTAINERS=$START_ANSWER
+else
+    START_CONTAINERS=yes
+fi
+
 # Installed now: the compose.yaml the last run wrote lists its service, "assistant".
 if grep -qx '  assistant:' "$PRODUCT_HOME/compose.yaml" 2>/dev/null; then
     LS_INSTALLED=yes
@@ -399,13 +412,18 @@ fi
 # the next run reads from it whether the LLM service is installed.
 $SUDO $COMPOSE $COMPOSE_FILES -f "$DEPS_YAML" config > compose.yaml.new 2>/dev/null
 mv compose.yaml.new compose.yaml
-$SUDO $COMPOSE down --remove-orphans
-echo "Start containers..."
-$SUDO $COMPOSE up -d
+if [ "$START_CONTAINERS" = yes ]; then
+    $SUDO $COMPOSE down --remove-orphans
+    echo "Start containers..."
+    $SUDO $COMPOSE up -d
+else
+    echo "Wrote ${PRODUCT_HOME}/compose.yaml and started no container (START_CONTAINERS=no). To start them:"
+    echo "  cd ${PRODUCT_HOME} && ${SUDO:+$SUDO }$COMPOSE down --remove-orphans && ${SUDO:+$SUDO }$COMPOSE up -d"
+fi
 
 # A local language model: the model, pulled into Ollama's volume, of the build the search was
 # evaluated with. A pull that fails leaves the rest running: natural-language search reads no
-# text until the model is there.
+# text until the model is there. With the containers not started, the command to pull it later.
 image_env() {
     $SUDO docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$LS_IMAGE" | sed -n "s/^$1=//p"
 }
@@ -413,21 +431,27 @@ if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = local ]; then
     LM_MODEL=$(image_env ACUMEN_LM_MODEL)
     LM_DIGEST=$(image_env ACUMEN_LM_MODEL_DIGEST)
     OLLAMA_CONTAINER="${PRODUCT_NAME}-ollama"
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-        $SUDO docker exec "$OLLAMA_CONTAINER" ollama list >/dev/null 2>&1 && break
-        sleep 2
-    done
-    echo "Pulling the language model ${LM_MODEL} into Ollama (about 6 GB the first time)..."
-    if $SUDO docker exec "$OLLAMA_CONTAINER" ollama pull "$LM_MODEL"; then
-        LM_ID=$($SUDO docker exec "$OLLAMA_CONTAINER" ollama list | awk -v model="$LM_MODEL" '$1 == model { print $2 }')
-        case "$LM_DIGEST" in
-            "$LM_ID"*) ;;
-            *) echo "Warning: Ollama holds another build of ${LM_MODEL} (${LM_ID}) than the one the search was" \
-                    "evaluated with ($(printf '%.12s' "$LM_DIGEST")): its answers may differ." ;;
-        esac
+    if [ "$START_CONTAINERS" = no ]; then
+        echo "Then pull the language model into Ollama (about 6 GB the first time); natural-language search reads" \
+             "no text until it is there:"
+        echo "  ${SUDO:+$SUDO }docker exec ${OLLAMA_CONTAINER} ollama pull ${LM_MODEL}"
     else
-        echo "Warning: the language model could not be pulled. Natural-language search reads no text until it is:" \
-             "run '$SUDO docker exec ${OLLAMA_CONTAINER} ollama pull ${LM_MODEL}'." >&2
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            $SUDO docker exec "$OLLAMA_CONTAINER" ollama list >/dev/null 2>&1 && break
+            sleep 2
+        done
+        echo "Pulling the language model ${LM_MODEL} into Ollama (about 6 GB the first time)..."
+        if $SUDO docker exec "$OLLAMA_CONTAINER" ollama pull "$LM_MODEL"; then
+            LM_ID=$($SUDO docker exec "$OLLAMA_CONTAINER" ollama list | awk -v model="$LM_MODEL" '$1 == model { print $2 }')
+            case "$LM_DIGEST" in
+                "$LM_ID"*) ;;
+                *) echo "Warning: Ollama holds another build of ${LM_MODEL} (${LM_ID}) than the one the search was" \
+                        "evaluated with ($(printf '%.12s' "$LM_DIGEST")): its answers may differ." ;;
+            esac
+        else
+            echo "Warning: the language model could not be pulled. Natural-language search reads no text until it is:" \
+                 "run '$SUDO docker exec ${OLLAMA_CONTAINER} ollama pull ${LM_MODEL}'." >&2
+        fi
     fi
 fi
 # A remote language model: whether its service answers (the LLM service's health in the
