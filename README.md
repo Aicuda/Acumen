@@ -22,7 +22,7 @@ By default the installer installs the `latest` version. Set `IMAGE_TAG` to insta
 curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/install.sh | sudo IMAGE_TAG=1.2.0 sh
 ```
 
-To upgrade or switch versions, run the installer again with the new `IMAGE_TAG`. It replaces the containers and keeps the configuration and data in `PRODUCT_HOME`. Pass the same options as the first installation, such as `OEM` and `IMAGE_PREFIX`: the installer does not remember them, and without `OEM` an OEM installation is replaced by the non-OEM acumen-ms. The LLM service is the exception: the installer finds out whether it is installed and offers to keep it. See [Installing the LLM service](#installing-the-llm-service).
+To upgrade or switch versions, run the installer again with the new `IMAGE_TAG`. It replaces the containers and keeps the configuration and data in `PRODUCT_HOME`. Pass the same options as the first installation, such as `OEM` and `IMAGE_PREFIX`: the installer does not remember them, and without `OEM` an OEM installation is replaced by the non-OEM acumen-ms. The LLM service is the exception: the installer finds out whether it is installed and offers to keep it, with its language model (local, remote with its address and token, or none). See [Installing the LLM service](#installing-the-llm-service).
 
 If an image of that version can't be found, the installer stops before it touches the running containers.
 
@@ -47,6 +47,10 @@ sudo IMAGE_PREFIX=192.168.0.5:5000/aicuda IMAGE_TAG=1.2.0 sh install.sh
 | `MS_IMAGE_TAG`, `AS_IMAGE_TAG`, `SS_IMAGE_TAG`, `LS_IMAGE_TAG` | from `IMAGE_TAG` | Version of one image, to run it at a different version from the others. Overrides `IMAGE_TAG`. |
 | `MS_IMAGE`, `AS_IMAGE`, `SS_IMAGE`, `LS_IMAGE` | `<IMAGE_PREFIX>/<PRODUCT_NAME>-ms[-<OEM>]:<MS_IMAGE_TAG>`, and so on | Full reference of one image. Overrides the prefix and the tag. |
 | `INSTALL_LS` | the installer asks | `yes` or `no`: install the LLM service, acumen-ls, or not, without asking. See [Installing the LLM service](#installing-the-llm-service). |
+| `LS_LANGUAGE_MODEL` | the installer asks | `local`, `remote` or `none`: where the LLM service's language model runs, without asking. See [The language model](#the-language-model). |
+| `LS_LANGUAGE_MODEL_URL` | as installed | With `LS_LANGUAGE_MODEL=remote`, the address of the language model service, such as `https://lm.example.com:8771/mcp`. |
+| `LS_LANGUAGE_MODEL_TOKEN` | as installed | With `LS_LANGUAGE_MODEL=remote`, the token the language model service gave this machine. |
+| `LS_LANGUAGE_MODEL_CA` | as installed | With `LS_LANGUAGE_MODEL=remote`, a certificate file (PEM) to trust for the language model service, when no public authority signed its own; `none` removes the one installed. |
 | `OEM` | empty | OEM build to install. See [OEM installation](#oem-installation). |
 | `PRODUCT_HOME` | `/opt/aicuda/acumen` | Host directory for configuration, data, logs and the generated `compose.yaml`. |
 | `PRODUCT_NAME` | `acumen` | Prefix of the image names and the container names. |
@@ -69,10 +73,28 @@ Without it, acumen-ms offers no natural-language search and leaves the LLM servi
 
 The LLM service runs on the same machine as acumen-ms, acumen-as and the database, and listens on 127.0.0.1 only. It needs:
 
-- An NVIDIA GPU, Turing or newer, as acumen-as does. On that GPU, besides analytics, about 3 GB of GPU memory all the time for its image model, and about 8 GB more while its language model is loaded: from a search until 5 minutes after the last one.
-- About 27 GB of disk for its image (about 12 GB to download), which carries both models. Nothing is downloaded at run time, so a machine without internet can run it.
+- An NVIDIA GPU, Turing or newer, as acumen-as does. On that GPU, besides analytics, about 3 GB of GPU memory all the time for its image model, which searches by how objects look.
+- About 2.5 GB more disk and download than acumen-as alone: the rest of its image, CUDA, Python and PyTorch, is the base the two share (the image `acumen-ai`), stored and downloaded once.
 
-To remove it, answer no when the installer asks, or run the installer with `INSTALL_LS=no`. Its image and its Docker volume (`acumen_ollama`, with the default `PRODUCT_HOME`) stay; remove them with `docker image rm` and `docker volume rm` to free the disk.
+To remove it, answer no when the installer asks, or run the installer with `INSTALL_LS=no`. Its images and the Docker volume of a local language model (`acumen_ollama`, with the default `PRODUCT_HOME`) stay; remove them with `docker image rm` and `docker volume rm` to free the disk.
+
+### The language model
+
+The language model reads plain-language searches (the times, cameras and object types in them) and checks search results by looking at their pictures. The LLM service prepares each of its calls and sends it to a language model service, over MCP. That service can run in three ways, which the installer asks about after the LLM service, or `LS_LANGUAGE_MODEL` chooses:
+
+- `local`: on this machine. The installer runs a stock Ollama (`ollama/ollama` from Docker Hub) and the language model service in front of it, both on 127.0.0.1 only, then pulls the model into Ollama: about 9 GB to download, so the machine needs the internet. The search text and the pictures stay on the machine. The model takes up to about 8 GB of GPU memory more while it is loaded: from a search until 5 minutes after the last one.
+- `remote`: a language model service that runs elsewhere, such as on a GPU server shared by several machines. The search text and the pictures of the results go there, so this machine needs no GPU memory for the language model. Give the service's address and the token it gave this machine:
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/install.sh | sudo INSTALL_LS=yes LS_LANGUAGE_MODEL=remote LS_LANGUAGE_MODEL_URL=https://lm.example.com:8771/mcp LS_LANGUAGE_MODEL_TOKEN=<token> sh
+  ```
+
+  The address must be HTTPS. When no public authority signed the service's certificate, give the certificate to trust as a file, `LS_LANGUAGE_MODEL_CA=/path/to/cert.pem`. The installer keeps the token and the certificate in `PRODUCT_HOME/secrets/ls`, which only the LLM service can read.
+- `none`: no language model, for a machine whose GPU is too small for one and that has no service to call. The Review page still searches by how objects look: a natural-language search matches the whole text against how the objects look, without reading times, cameras or object types from it, and the Review page cannot check the results.
+
+The installer remembers the choice, the address, the token and the certificate: when it runs again, Enter keeps them, and so does a run with no terminal to ask on. Set the variables to change them.
+
+Setting up a language model service for other machines to call is described in the Acumen-LS README ("A language model service for other machines").
 
 ## OEM installation
 
