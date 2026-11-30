@@ -110,6 +110,25 @@ The language model reads plain-language searches (the times, cameras and object 
 
 The installer remembers the choice, the Ollama server, the key and the Claude model: when it runs again, Enter keeps them, and so does a run with no terminal to ask on. Set the variables to change them.
 
+### Switching the language model
+
+To switch an installed machine between Ollama and the Claude API, or to none, run the installer again with the new `LS_LANGUAGE_MODEL`, or answer its question with the new choice. Give it the installed version as `IMAGE_TAG` and the options of the first installation, such as `OEM` and `IMAGE_PREFIX`, as for an upgrade: without `IMAGE_TAG` it installs `latest`.
+
+```bash
+# To the Claude API
+curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/install.sh | sudo IMAGE_TAG=1.2.0 INSTALL_LS=yes LS_LANGUAGE_MODEL=claude LS_CLAUDE_API_KEY=<key> sh
+
+# To Ollama on this machine
+curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/install.sh | sudo IMAGE_TAG=1.2.0 INSTALL_LS=yes LS_LANGUAGE_MODEL=ollama LS_OLLAMA_URL=local sh
+```
+
+The installer stops and starts all the Acumen containers, as for an upgrade.
+
+- From Ollama on this machine to the Claude API (or to none), it removes the Ollama container. Ollama's volume (`acumen_ollama`, with the default `PRODUCT_HOME`) stays, with the model in it, so a switch back to Ollama does not download the model again.
+- From the Claude API to Ollama (or to none), it keeps neither the API key nor the Claude model. A later switch back to the Claude API needs `LS_CLAUDE_API_KEY` again, and `LS_CLAUDE_MODEL` again for another model than the default.
+
+Before switching to the Claude API, give the API key's organization credit in the Claude Console (Settings, Billing). Usage credits of a Claude plan (the Claude apps, Claude Code) do not pay for the API. The installer's check after starting the containers shows that the Claude API takes the key, not that the account has credit: an account without credit shows only when the first search fails.
+
 ## OEM installation
 
 Set `OEM` to install an OEM build. Supported values: `anasystem`.
