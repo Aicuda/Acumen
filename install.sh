@@ -160,22 +160,19 @@ fi
 
 # The LLM service's language model, which reads plain-language searches and checks results.
 # LS_LANGUAGE_MODEL chooses:
-#   local   on this box: a stock Ollama with the model, and the language model service in front
-#           of it (compose.local-model.yaml in the acumen-ls image). The search text and the
-#           pictures stay here; the model takes up to about 8 GB of GPU memory while in use.
-#   remote  a language model service elsewhere, at LS_LANGUAGE_MODEL_URL (https://...), with the
-#           token LS_LANGUAGE_MODEL_TOKEN that it gave this box, and LS_LANGUAGE_MODEL_CA, a
-#           certificate file to trust when no public authority signed the service's. The search
-#           text and the pictures of the results go there; no GPU memory is needed for it here.
+#   local   on this box: a stock Ollama with the model (compose.local-model.yaml in the acumen-ls
+#           image), which the LLM service calls. The search text and the pictures stay here; the
+#           model takes up to about 8 GB of GPU memory while in use.
+#   remote  the Claude API, with the API key LS_CLAUDE_API_KEY. The search text, the user's
+#           camera names and the pictures of checked results go to Anthropic; no GPU memory is
+#           needed for it here. LS_CLAUDE_MODEL names another model than the LLM service's default.
 #   none    no language model: search by look only.
 # When it is not set, the installer asks, offering what is installed now (local for a new
 # installation); with no terminal to ask on, it keeps what is installed now. The compose.yaml
-# the last run wrote holds the choice and the address; the token and the certificate are kept
-# in $PRODUCT_HOME/secrets/ls, readable by the LLM service only.
+# the last run wrote holds the choice; the API key is kept in $PRODUCT_HOME/secrets/ls,
+# readable by the LLM service only.
 LS_SECRETS_DIR="$PRODUCT_HOME/secrets/ls"
-LS_TOKEN_FILE="$LS_SECRETS_DIR/language-model-token"
-LS_CA_FILE="$LS_SECRETS_DIR/language-model-ca.pem"
-LS_LOCAL_URL=http://127.0.0.1:8771/mcp
+LS_KEY_FILE="$LS_SECRETS_DIR/claude-api-key"
 # The user the LLM service runs as (acumen-ls Dockerfile).
 LS_UID=10001
 
@@ -197,19 +194,19 @@ ask() {
 }
 
 LM_INSTALLED=
-LM_INSTALLED_URL=
 if [ "$LS_INSTALLED" = yes ]; then
-    LM_INSTALLED_URL=$(installed_value ACUMEN_LS_LM_URL)
-    if grep -qx '  language-model:' "$PRODUCT_HOME/compose.yaml" 2>/dev/null; then
-        LM_INSTALLED=local
-    elif [ -n "$LM_INSTALLED_URL" ]; then
-        LM_INSTALLED=remote
-    elif [ "$(installed_value ACUMEN_LS_OLLAMA_SERVE)" = on ]; then
-        # An older LLM service, which ran Ollama in its own container.
-        LM_INSTALLED=local
-    else
-        LM_INSTALLED=none
-    fi
+    case "$(installed_value ACUMEN_LS_LANGUAGE_MODEL)" in
+        ollama) LM_INSTALLED=local ;;
+        claude) LM_INSTALLED=remote ;;
+        *)
+            if grep -qx '  language-model:' "$PRODUCT_HOME/compose.yaml" 2>/dev/null \
+                    || [ "$(installed_value ACUMEN_LS_OLLAMA_SERVE)" = on ]; then
+                # An older LLM service, with Ollama behind a language model service or in its own container.
+                LM_INSTALLED=local
+            else
+                LM_INSTALLED=none
+            fi ;;
+    esac
 fi
 
 if [ "$INSTALL_LS" = yes ]; then
@@ -225,8 +222,8 @@ if [ "$INSTALL_LS" = yes ]; then
             "The LLM service's language model reads plain-language searches and checks results:" \
             "  local   on this box. The search text and the pictures stay here; it takes up to" \
             "          8 GB of GPU memory while in use, and about 9 GB to download (Ollama, the model)." \
-            "  remote  a language model service elsewhere: its address and the token it gave this" \
-            "          box. The search text and the pictures of the results go there." \
+            "  remote  the Claude API, with an Anthropic API key. The search text, the camera names" \
+            "          and the pictures of checked results go to Anthropic." \
             "  none    none: the Review page searches by how objects look only." >/dev/tty
         LS_LANGUAGE_MODEL=
         while [ -z "$LS_LANGUAGE_MODEL" ]; do
@@ -244,52 +241,24 @@ if [ "$INSTALL_LS" = yes ]; then
 fi
 
 if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = remote ]; then
-    if [ "$LM_INSTALLED" = remote ]; then
-        LM_OFFERED_URL=$LM_INSTALLED_URL
-    else
-        LM_OFFERED_URL=
-    fi
-    if [ -z "$LS_LANGUAGE_MODEL_URL" ] && ( : </dev/tty ) 2>/dev/null; then
-        while [ -z "$LS_LANGUAGE_MODEL_URL" ]; do
-            ask "Address of the language model service, https://<host>:<port>/mcp${LM_OFFERED_URL:+ [$LM_OFFERED_URL]}: "
-            LS_LANGUAGE_MODEL_URL=${ASKED:-$LM_OFFERED_URL}
-        done
-    fi
-    LS_LANGUAGE_MODEL_URL=${LS_LANGUAGE_MODEL_URL:-$LM_OFFERED_URL}
-    case "$LS_LANGUAGE_MODEL_URL" in
-        https://?*) ;;
-        "") echo "A remote language model needs LS_LANGUAGE_MODEL_URL, the address of its service." >&2; exit 1 ;;
-        *) echo "LS_LANGUAGE_MODEL_URL must start with https:// (the token and the pictures cross the network), not '${LS_LANGUAGE_MODEL_URL}'." >&2; exit 1 ;;
-    esac
-    if [ -z "$LS_LANGUAGE_MODEL_TOKEN" ] && ( : </dev/tty ) 2>/dev/null; then
-        if [ -s "$LS_TOKEN_FILE" ]; then
-            ask "The token the language model service gave this box [Enter keeps the installed one]: " hidden
+    if [ -z "$LS_CLAUDE_API_KEY" ] && ( : </dev/tty ) 2>/dev/null; then
+        if [ -s "$LS_KEY_FILE" ]; then
+            ask "Anthropic API key for the Claude API [Enter keeps the installed one]: " hidden
         else
             ASKED=
             while [ -z "$ASKED" ]; do
-                ask "The token the language model service gave this box: " hidden
+                ask "Anthropic API key for the Claude API: " hidden
             done
         fi
-        LS_LANGUAGE_MODEL_TOKEN=$ASKED
+        LS_CLAUDE_API_KEY=$ASKED
     fi
-    if [ -z "$LS_LANGUAGE_MODEL_TOKEN" ] && [ ! -s "$LS_TOKEN_FILE" ]; then
-        echo "A remote language model needs LS_LANGUAGE_MODEL_TOKEN, the token its service gave this box." >&2
+    if [ -z "$LS_CLAUDE_API_KEY" ] && [ ! -s "$LS_KEY_FILE" ]; then
+        echo "A remote language model needs LS_CLAUDE_API_KEY, an Anthropic API key for the Claude API." >&2
         exit 1
     fi
-    if [ -z "${LS_LANGUAGE_MODEL_CA+set}" ] && ( : </dev/tty ) 2>/dev/null; then
-        if [ -s "$LS_CA_FILE" ]; then
-            ask "A certificate file to trust for the service (PEM) [Enter keeps the installed one; none removes it]: "
-        else
-            ask "A certificate file to trust for the service (PEM), when no public authority signed its own [Enter: none]: "
-        fi
-        [ -n "$ASKED" ] && LS_LANGUAGE_MODEL_CA=$ASKED
-    fi
-    # "none" removes the one installed.
-    [ "$LS_LANGUAGE_MODEL_CA" = none ] && LS_LANGUAGE_MODEL_CA=-
-    if [ -n "$LS_LANGUAGE_MODEL_CA" ] && [ "$LS_LANGUAGE_MODEL_CA" != - ] && [ ! -r "$LS_LANGUAGE_MODEL_CA" ]; then
-        echo "LS_LANGUAGE_MODEL_CA names no file that can be read: '${LS_LANGUAGE_MODEL_CA}'." >&2
-        exit 1
-    fi
+    # The model: as given, else as installed, else the LLM service's default.
+    LS_CLAUDE_MODEL=${LS_CLAUDE_MODEL-$(installed_value ACUMEN_LS_CLAUDE_MODEL)}
+    export LS_CLAUDE_MODEL
 fi
 
 $SUDO mkdir -p "$VIDEOS_METADATA_DIR" "$TIMESCALEDB_METADATA_DIR" \
@@ -298,28 +267,21 @@ $SUDO chown -R 1000 "$TIMESCALEDB_METADATA_DIR"
 # Everything but secrets/, which only its service may read.
 $SUDO find "$PRODUCT_HOME" -path "$PRODUCT_HOME/secrets" -prune -o -exec chmod 777 {} +
 
-# The token and the certificate of a remote language model; no other choice keeps them.
+# The API key of a remote language model; no other choice keeps it. An older installation's
+# token and certificate (of a language model service) go.
+$SUDO rm -f "$LS_SECRETS_DIR/language-model-token" "$LS_SECRETS_DIR/language-model-ca.pem"
 if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = remote ]; then
     $SUDO mkdir -p "$LS_SECRETS_DIR"
     $SUDO chmod 755 "$PRODUCT_HOME/secrets"
     $SUDO chown "$LS_UID" "$LS_SECRETS_DIR"
     $SUDO chmod 700 "$LS_SECRETS_DIR"
-    if [ -n "$LS_LANGUAGE_MODEL_TOKEN" ]; then
-        printf '%s\n' "$LS_LANGUAGE_MODEL_TOKEN" | $SUDO tee "$LS_TOKEN_FILE" >/dev/null
+    if [ -n "$LS_CLAUDE_API_KEY" ]; then
+        printf '%s\n' "$LS_CLAUDE_API_KEY" | $SUDO tee "$LS_KEY_FILE" >/dev/null
     fi
-    if [ "$LS_LANGUAGE_MODEL_CA" = - ]; then
-        $SUDO rm -f "$LS_CA_FILE"
-    elif [ -n "$LS_LANGUAGE_MODEL_CA" ]; then
-        $SUDO cp "$LS_LANGUAGE_MODEL_CA" "$LS_CA_FILE"
-    fi
-    for SECRET in "$LS_TOKEN_FILE" "$LS_CA_FILE"; do
-        if [ -e "$SECRET" ]; then
-            $SUDO chown "$LS_UID" "$SECRET"
-            $SUDO chmod 600 "$SECRET"
-        fi
-    done
+    $SUDO chown "$LS_UID" "$LS_KEY_FILE"
+    $SUDO chmod 600 "$LS_KEY_FILE"
 else
-    $SUDO rm -f "$LS_TOKEN_FILE" "$LS_CA_FILE"
+    $SUDO rm -f "$LS_KEY_FILE"
 fi
 
 cd "$PRODUCT_HOME"
@@ -347,18 +309,36 @@ if [ "$INSTALL_LS" = yes ]; then
     # PRODUCT_HOME folder, as without the LLM service.
     sed -i '/^name:/d' "$LS_YAML"
     COMPOSE_FILES="$COMPOSE_FILES -f $LS_YAML"
-    # Where the LLM service sends its model calls (LS_LM_URL in its compose.yaml).
-    if ! $SUDO docker run --rm --entrypoint=cat $LS_IMAGE /opt/aicuda/acumen-ls/compose.local-model.yaml > "$LS_LOCAL_YAML" 2>/dev/null; then
-        # An older image, whose LLM service runs Ollama itself (LS_OLLAMA_SERVE).
-        echo "This acumen-ls image runs its language model itself: LS_LANGUAGE_MODEL does not apply to it."
-        LS_LANGUAGE_MODEL=
-    elif [ "$LS_LANGUAGE_MODEL" = local ]; then
-        COMPOSE_FILES="$COMPOSE_FILES -f $LS_LOCAL_YAML"
-        export LS_LM_URL="$LS_LOCAL_URL"
-    elif [ "$LS_LANGUAGE_MODEL" = remote ]; then
-        export LS_LM_URL="$LS_LANGUAGE_MODEL_URL"
+    # The LLM service's language model. Local: Ollama's service, from the image's
+    # compose.local-model.yaml, joins compose.yaml. The image decides how the LLM service reaches
+    # it: since 2026-11-30 through its connector (LS_LM in its compose.yaml); an image of
+    # 2026-11-29 through a language model service in front of Ollama (LS_LM_URL), which that
+    # same file adds, and with no Claude connector; an older one runs Ollama itself.
+    if grep -q 'ACUMEN_LS_LANGUAGE_MODEL' "$LS_YAML"; then
+        LS_CONNECTORS=yes
     else
+        LS_CONNECTORS=no
+    fi
+    if [ "$LS_LANGUAGE_MODEL" = local ]; then
+        if ! $SUDO docker run --rm --entrypoint=cat $LS_IMAGE /opt/aicuda/acumen-ls/compose.local-model.yaml > "$LS_LOCAL_YAML" 2>/dev/null; then
+            echo "This acumen-ls image runs its language model itself: LS_LANGUAGE_MODEL does not apply to it."
+            LS_LANGUAGE_MODEL=
+        else
+            COMPOSE_FILES="$COMPOSE_FILES -f $LS_LOCAL_YAML"
+            if [ "$LS_CONNECTORS" = yes ]; then
+                export LS_LM=ollama
+            else
+                export LS_LM_URL=http://127.0.0.1:8771/mcp
+            fi
+        fi
+    elif [ "$LS_LANGUAGE_MODEL" = remote ] && [ "$LS_CONNECTORS" = no ]; then
+        echo "Warning: this acumen-ls image cannot call the Claude API: it runs without a language model." >&2
+        echo "Install an acumen-ls image of 2026-11-30 or later for LS_LANGUAGE_MODEL=remote." >&2
         export LS_LM_URL=
+    elif [ "$LS_LANGUAGE_MODEL" = remote ]; then
+        export LS_LM=claude
+    else
+        export LS_LM=none LS_LM_URL=
     fi
 fi
 
@@ -377,10 +357,9 @@ fi
 #   acumen-ls  assistant   timescaledb, healthy, before it starts: it searches the results.
 #                          The pictures acumen-as writes (MEDIA_ROOT, above) and the table
 #                          acumen-as's migration makes: it retries until the table is there.
-#                          Its language model service (LS_LM_URL): it asks it again on each
-#                          call, so the service may start later or be elsewhere.
-#              language-model, ollama (a local language model): nothing from the others. The
-#                          language model service asks Ollama again on each call.
+#                          Its language model (LS_LM): Ollama on this box or the Claude API,
+#                          asked again on each call, so Ollama may start later.
+#              ollama      (a local language model): nothing from the others.
 if [ "$INSTALL_LS" = yes ]; then
     LS_URL=http://127.0.0.1:8770/mcp
 else
@@ -428,8 +407,13 @@ image_env() {
     $SUDO docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$LS_IMAGE" | sed -n "s/^$1=//p"
 }
 if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = local ]; then
-    LM_MODEL=$(image_env ACUMEN_LM_MODEL)
-    LM_DIGEST=$(image_env ACUMEN_LM_MODEL_DIGEST)
+    # The image names the model and its evaluated build (an image of 2026-11-29: ACUMEN_LM_*).
+    LM_MODEL=$(image_env ACUMEN_LS_OLLAMA_MODEL)
+    LM_DIGEST=$(image_env ACUMEN_LS_OLLAMA_MODEL_DIGEST)
+    if [ -z "$LM_MODEL" ]; then
+        LM_MODEL=$(image_env ACUMEN_LM_MODEL)
+        LM_DIGEST=$(image_env ACUMEN_LM_MODEL_DIGEST)
+    fi
     OLLAMA_CONTAINER="${PRODUCT_NAME}-ollama"
     if [ "$START_CONTAINERS" = no ]; then
         echo "Then pull the language model into Ollama (about 6 GB the first time); natural-language search reads" \
@@ -454,15 +438,21 @@ if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = local ]; then
         fi
     fi
 fi
-# A remote language model: whether its service answers (the LLM service's health in the
-# service list of acumen-ms says whether it takes the token and has the model).
-if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = remote ] && command -v curl >/dev/null 2>&1; then
-    if [ -s "$LS_CA_FILE" ]; then
-        set -- --cacert "$LS_CA_FILE"
-    else
-        set --
-    fi
-    if ! $SUDO curl -fsS --max-time 10 "$@" "${LS_LANGUAGE_MODEL_URL%/mcp}/health" >/dev/null; then
-        echo "Warning: the language model service at ${LS_LANGUAGE_MODEL_URL} does not answer from this box." >&2
-    fi
+# A remote language model: whether the Claude API takes the key and has the model, as the LLM
+# service itself finds out (its /health), so the key never appears on a command line.
+LS_CONTAINER="${PRODUCT_NAME}-ls"
+LM_HEALTH='import json, urllib.request
+part = json.load(urllib.request.urlopen("http://127.0.0.1:8770/health", timeout=5))["languageModel"]
+print("ready" if part["ready"] else part.get("detail") or part.get("state"))'
+if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = remote ] && [ "$START_CONTAINERS" = yes ]; then
+    LM_STATE=
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+        LM_STATE=$($SUDO docker exec "$LS_CONTAINER" python -c "$LM_HEALTH" 2>/dev/null) && break
+        sleep 2
+    done
+    case "$LM_STATE" in
+        ready) echo "The Claude API takes this machine's API key." ;;
+        "") echo "Warning: the LLM service did not answer, so the API key is not checked yet." >&2 ;;
+        *) echo "Warning: the Claude API cannot answer yet: ${LM_STATE}" >&2 ;;
+    esac
 fi
