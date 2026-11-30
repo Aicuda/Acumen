@@ -22,7 +22,7 @@ By default the installer installs the `latest` version. Set `IMAGE_TAG` to insta
 curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/install.sh | sudo IMAGE_TAG=1.2.0 sh
 ```
 
-To upgrade or switch versions, run the installer again with the new `IMAGE_TAG`. It replaces the containers and keeps the configuration and data in `PRODUCT_HOME`. Pass the same options as the first installation, such as `OEM` and `IMAGE_PREFIX`: the installer does not remember them, and without `OEM` an OEM installation is replaced by the non-OEM acumen-ms. The LLM service is the exception: the installer finds out whether it is installed and offers to keep it, with its language model (local, remote with its Claude API key, or none). See [Installing the LLM service](#installing-the-llm-service).
+To upgrade or switch versions, run the installer again with the new `IMAGE_TAG`. It replaces the containers and keeps the configuration and data in `PRODUCT_HOME`. Pass the same options as the first installation, such as `OEM` and `IMAGE_PREFIX`: the installer does not remember them, and without `OEM` an OEM installation is replaced by the non-OEM acumen-ms. The LLM service is the exception: the installer finds out whether it is installed and offers to keep it, with its language model (Ollama with its server, the Claude API with its key, or none). See [Installing the LLM service](#installing-the-llm-service).
 
 If an image of that version can't be found, the installer stops before it touches the running containers.
 
@@ -47,9 +47,10 @@ sudo IMAGE_PREFIX=192.168.0.5:5000/aicuda IMAGE_TAG=1.2.0 sh install.sh
 | `MS_IMAGE_TAG`, `AS_IMAGE_TAG`, `SS_IMAGE_TAG`, `LS_IMAGE_TAG` | from `IMAGE_TAG` | Version of one image, to run it at a different version from the others. Overrides `IMAGE_TAG`. |
 | `MS_IMAGE`, `AS_IMAGE`, `SS_IMAGE`, `LS_IMAGE` | `<IMAGE_PREFIX>/<PRODUCT_NAME>-ms[-<OEM>]:<MS_IMAGE_TAG>`, and so on | Full reference of one image. Overrides the prefix and the tag. |
 | `INSTALL_LS` | the installer asks | `yes` or `no`: install the LLM service, acumen-ls, or not, without asking. See [Installing the LLM service](#installing-the-llm-service). |
-| `LS_LANGUAGE_MODEL` | the installer asks | `local`, `remote` or `none`: where the LLM service's language model runs, without asking. See [The language model](#the-language-model). |
-| `LS_CLAUDE_API_KEY` | as installed | With `LS_LANGUAGE_MODEL=remote`, the Anthropic API key for the Claude API. |
-| `LS_CLAUDE_MODEL` | as installed, else the LLM service's default | With `LS_LANGUAGE_MODEL=remote`, the Claude model to use, such as `claude-sonnet-5-5`. |
+| `LS_LANGUAGE_MODEL` | the installer asks | `ollama`, `claude` or `none`: where the LLM service's language model runs, without asking. See [The language model](#the-language-model). `local` and `remote`, their earlier names, still work. |
+| `LS_OLLAMA_URL` | as installed, else `local` | With `LS_LANGUAGE_MODEL=ollama`, the Ollama server: `local` for this machine, or another machine's address, `http://<host>:<port>` (an address alone means port 11434, Ollama's). |
+| `LS_CLAUDE_API_KEY` | as installed | With `LS_LANGUAGE_MODEL=claude`, the Anthropic API key for the Claude API. |
+| `LS_CLAUDE_MODEL` | as installed, else the LLM service's default | With `LS_LANGUAGE_MODEL=claude`, the Claude model to use, such as `claude-sonnet-5-5`. |
 | `START_CONTAINERS` | `yes` | `no`: pull the images and write `compose.yaml`, but stop and start no container. See [Writing compose.yaml without starting the containers](#writing-composeyaml-without-starting-the-containers). |
 | `OEM` | empty | OEM build to install. See [OEM installation](#oem-installation). |
 | `PRODUCT_HOME` | `/opt/aicuda/acumen` | Host directory for configuration, data, logs and the generated `compose.yaml`. |
@@ -68,7 +69,7 @@ sudo docker compose down --remove-orphans
 sudo docker compose up -d
 ```
 
-With a local language model, the installer does not pull the model into Ollama either, since that needs Ollama running: after starting the containers, run the `ollama pull` command the installer prints.
+With the language model on this machine, the installer does not pull the model into Ollama either, since that needs Ollama running: after starting the containers, run the `ollama pull` command the installer prints.
 
 ## Installing the LLM service
 
@@ -89,23 +90,25 @@ The LLM service runs on the same machine as acumen-ms, acumen-as and the databas
 - An NVIDIA GPU, Turing or newer, as acumen-as does. On that GPU, besides analytics, about 3 GB of GPU memory all the time for its image model, which searches by how objects look.
 - About 2.5 GB more disk and download than acumen-as alone: the rest of its image, CUDA, Python and PyTorch, is the base the two share (the image `acumen-ai`), stored and downloaded once.
 
-To remove it, answer no when the installer asks, or run the installer with `INSTALL_LS=no`. Its images and the Docker volume of a local language model (`acumen_ollama`, with the default `PRODUCT_HOME`) stay; remove them with `docker image rm` and `docker volume rm` to free the disk.
+To remove it, answer no when the installer asks, or run the installer with `INSTALL_LS=no`. Its images and the Docker volume of a language model on this machine (`acumen_ollama`, with the default `PRODUCT_HOME`) stay; remove them with `docker image rm` and `docker volume rm` to free the disk.
 
 ### The language model
 
 The language model reads plain-language searches (the times, cameras and object types in them) and checks search results by looking at their pictures. The LLM service prepares each of its calls and sends it to the language model itself, which can run in three ways. The installer asks about it after the LLM service, or `LS_LANGUAGE_MODEL` chooses:
 
-- `local`: on this machine. The installer runs a stock Ollama (`ollama/ollama` from Docker Hub) on 127.0.0.1 only, then pulls the model into Ollama: about 9 GB to download, so the machine needs the internet. The search text and the pictures stay on the machine. The model takes up to about 8 GB of GPU memory more while it is loaded: from a search until 5 minutes after the last one.
-- `remote`: the Claude API, Anthropic's language model service. The search text, the names of the user's cameras and the pictures of checked results go to Anthropic, so use it only where they may leave the site; this machine needs no GPU memory for the language model, but needs the internet, and each search costs API usage on the key's account. Give an Anthropic API key:
+- `ollama`: an [Ollama](https://ollama.com) server. The installer asks where it is, or `LS_OLLAMA_URL` says:
+  - `local` (the default): on this machine. The installer runs a stock Ollama (`ollama/ollama` from Docker Hub) on 127.0.0.1 only, then pulls the model into Ollama: about 9 GB to download, so the machine needs the internet. The search text and the pictures stay on the machine. The model takes up to about 8 GB of GPU memory more while it is loaded: from a search until 5 minutes after the last one.
+  - another machine's address, such as `http://192.168.1.20:11434`: an Ollama server you run, for example on a machine with a larger GPU, shared by several Acumen machines. Nothing more is installed here. Pull the model on that server yourself (`ollama pull qwen3-vl:8b-instruct`, the model the search was evaluated with). After starting the containers, the installer says whether the server answers and has the model. The search text and the pictures of checked results cross your network to the server, in clear over `http://`: Ollama has no login or encryption of its own, so keep the server on a network you trust, or behind an `https://` proxy.
+- `claude`: the Claude API, Anthropic's language model service. The search text, the names of the user's cameras and the pictures of checked results go to Anthropic, so use it only where they may leave the site; this machine needs no GPU memory for the language model, but needs the internet, and each search costs API usage on the key's account. Give an Anthropic API key:
 
   ```bash
-  curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/install.sh | sudo INSTALL_LS=yes LS_LANGUAGE_MODEL=remote LS_CLAUDE_API_KEY=<key> sh
+  curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/install.sh | sudo INSTALL_LS=yes LS_LANGUAGE_MODEL=claude LS_CLAUDE_API_KEY=<key> sh
   ```
 
-  Run without `LS_CLAUDE_API_KEY`, the installer asks for the key without showing it. It keeps the key in `PRODUCT_HOME/secrets/ls`, which only the LLM service can read, and after starting the containers says whether the Claude API takes it. `LS_CLAUDE_MODEL` picks another model than the LLM service's default.
+  Run without `LS_CLAUDE_API_KEY`, the installer asks for the key without showing it. It writes the key into `PRODUCT_HOME/compose.yaml`, which every user of the machine can read, as the containers' settings in `docker inspect` can for every user of Docker, and after starting the containers says whether the Claude API takes it. `LS_CLAUDE_MODEL` picks another model than the LLM service's default.
 - `none`: no language model, for a machine whose GPU is too small for one and whose pictures may not leave the site. The Review page still searches by how objects look: a natural-language search matches the whole text against how the objects look, without reading times, cameras or object types from it, and the Review page cannot check the results.
 
-The installer remembers the choice, the key and the model: when it runs again, Enter keeps them, and so does a run with no terminal to ask on. Set the variables to change them.
+The installer remembers the choice, the Ollama server, the key and the Claude model: when it runs again, Enter keeps them, and so does a run with no terminal to ask on. Set the variables to change them.
 
 ## OEM installation
 
