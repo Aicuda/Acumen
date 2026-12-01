@@ -66,6 +66,7 @@ fi
 
 MODELS_DIR="${PRODUCT_HOME}/models"
 LOG_DIR="${PRODUCT_HOME}/logs"
+SSL_DIR="${PRODUCT_HOME}/etc/ssl"
 VIDEOS_METADATA_DIR="${PRODUCT_HOME}/metadata/videos"
 TIMESCALEDB_METADATA_DIR="${PRODUCT_HOME}/metadata/pgdata"
 RECORDINGS_METADATA_DIR="${PRODUCT_HOME}/metadata/recordings"
@@ -73,6 +74,15 @@ SNAPSHOTS_METADATA_DIR="${PRODUCT_HOME}/metadata/snapshots"
 
 if command -v sudo >/dev/null 2>&1; then
     SUDO="sudo -E"
+
+    case "$(sudo --version 2>/dev/null | head -n 1 || true)" in
+        sudo-rs*)
+            SUDO="sudo --preserve-env=PRODUCT_HOME,PRODUCT_NAME,MS_IMAGE,AS_IMAGE,SS_IMAGE,MS_HOST,AS_HOST,SS_HOST,TIMESCALEDB_IMAGE"
+            ;;
+        "Sudo version"*)
+            SUDO="sudo -E"
+            ;;
+    esac
 else
     SUDO=""
 fi
@@ -315,7 +325,10 @@ if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = claude ]; then
 fi
 
 $SUDO mkdir -p "$VIDEOS_METADATA_DIR" "$TIMESCALEDB_METADATA_DIR" \
-   "$MODELS_DIR" "$LOG_DIR" "$RECORDINGS_METADATA_DIR" "$SNAPSHOTS_METADATA_DIR"
+   "$MODELS_DIR" "$LOG_DIR" "$SSL_DIR" "$RECORDINGS_METADATA_DIR" \
+   "$SNAPSHOTS_METADATA_DIR"
+$SUDO touch "$LOG_DIR/supervisord.log"
+
 $SUDO chown -R 1000 "$TIMESCALEDB_METADATA_DIR"
 # Everything but an older installation's secrets/ (below). The services may be running: a file
 # they remove meanwhile (a picture written under a .part name, a recycled WAL segment) is skipped,
