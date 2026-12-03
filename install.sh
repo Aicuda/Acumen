@@ -1,6 +1,18 @@
 #!/usr/bin/env sh
+#
+# Installs or upgrades Acumen, or changes the settings of its LLM service:
+#   1. It asks about the LLM service.
+#   2. It asks whether to pull the images and start the containers.
+#   3. Yes: it pulls the images, writes compose.yaml with the answers and starts the containers.
+#      No: it only writes the answers to the compose.yaml that is there; nothing is pulled or started.
+# It takes no arguments: environment variables answer the questions in advance (README, Options).
 
 set -e
+
+if [ "$#" -ne 0 ]; then
+    echo "install.sh takes no arguments: its options are environment variables." >&2
+    exit 1
+fi
 
 MS_YAML=compose.ms.yaml
 AS_YAML=compose.as.yaml
@@ -10,10 +22,13 @@ LS_LOCAL_YAML=compose.ls-local-model.yaml
 DEPS_YAML=compose.deps.yaml
 
 cleanup() {
-    rm -f "$MS_YAML" "$AS_YAML" "$SS_YAML" "$LS_YAML" "$LS_LOCAL_YAML" "$DEPS_YAML" compose.yaml.new
+    rm -f "$MS_YAML" "$AS_YAML" "$SS_YAML" "$LS_YAML" "$LS_LOCAL_YAML" "$DEPS_YAML" compose.yaml.new compose.yaml.tmp
 }
 
 trap cleanup EXIT
+
+# Whether the acumen-ls image is chosen: without pulls, it is otherwise of the version installed.
+LS_IMAGE_GIVEN="${LS_IMAGE}${LS_IMAGE_TAG}${IMAGE_TAG}${IMAGE_PREFIX}"
 
 export PRODUCT_HOME="${PRODUCT_HOME:-/opt/aicuda/acumen}"
 export PRODUCT_NAME="${PRODUCT_NAME:-acumen}"
@@ -77,7 +92,7 @@ if command -v sudo >/dev/null 2>&1; then
 
     case "$(sudo --version 2>/dev/null | head -n 1 || true)" in
         sudo-rs*)
-            SUDO="sudo --preserve-env=PRODUCT_HOME,PRODUCT_NAME,MS_IMAGE,AS_IMAGE,SS_IMAGE,MS_HOST,AS_HOST,SS_HOST,TIMESCALEDB_IMAGE"
+            SUDO="sudo --preserve-env=PRODUCT_HOME,PRODUCT_NAME,MS_IMAGE,AS_IMAGE,SS_IMAGE,MS_HOST,AS_HOST,SS_HOST,TIMESCALEDB_IMAGE,LS_IMAGE,MEDIA_ROOT,OLLAMA_IMAGE,LS_VISION,LS_OLLAMA_URL,LS_LLM_PROVIDER,LS_LLM_API_KEY,LS_LLM_MODEL,LS_LLM_EFFORT"
             ;;
         "Sudo version"*)
             SUDO="sudo -E"
@@ -106,8 +121,9 @@ yes_or_no() {
     esac
 }
 
-# START_CONTAINERS=no pulls the images and writes compose.yaml, but stops and starts no
-# container: the running installation, if any, runs on as it is until it is started by hand.
+# START_CONTAINERS=yes pulls the images, writes compose.yaml and starts the containers; no only writes
+# the answers about the LLM service to the compose.yaml that is there. When it is not set, the
+# installer asks, after its other questions; with no terminal to ask on, it is yes.
 if [ -n "$START_CONTAINERS" ]; then
     START_ANSWER=$(yes_or_no "$START_CONTAINERS")
     if [ -z "$START_ANSWER" ]; then
@@ -116,7 +132,7 @@ if [ -n "$START_CONTAINERS" ]; then
     fi
     START_CONTAINERS=$START_ANSWER
 else
-    START_CONTAINERS=yes
+    START_CONTAINERS=ask
 fi
 
 # Installed now: the compose.yaml the last run wrote lists its service, "assistant".
@@ -125,6 +141,15 @@ if grep -qx '  assistant:' "$PRODUCT_HOME/compose.yaml" 2>/dev/null; then
 else
     LS_INSTALLED=no
 fi
+
+# A key of a service in the compose.yaml the last run wrote ("" when it has none).
+service_value() {
+    awk -v service="  $1:" -v key="$2:" '
+        /^[^ #]/ { services = ($0 == "services:") }
+        services && /^  [^ #]/ { found = ($0 == service) }
+        services && found && /^    [^ #]/ && $1 == key { gsub(/["\047]/, "", $2); print $2; exit }
+    ' "$PRODUCT_HOME/compose.yaml"
+}
 
 if [ -n "$INSTALL_LS" ]; then
     LS_ANSWER=$(yes_or_no "$INSTALL_LS")
@@ -169,26 +194,33 @@ if [ "$INSTALL_LS" = no ] && [ "$LS_INSTALLED" = yes ]; then
 fi
 
 # The LLM service's language model, which reads plain-language searches and checks results.
-# LS_LANGUAGE_MODEL chooses:
-#   ollama  an Ollama server. LS_OLLAMA_URL is its address: local (or empty) for this box, where
-#           the installer runs a stock Ollama (compose.local-model.yaml in the acumen-ls image)
-#           and pulls the model into it; or another machine's, http://<host>:<port> (an address
-#           alone means http://<address>:11434, Ollama's port), where the site pulls the model
-#           itself and the installer only checks that it is there. The search text and the
-#           pictures stay on the site, but cross the network in clear to a server elsewhere over
-#           http://. On this box the model takes up to about 8 GB of GPU memory while in use.
-#   claude  the Claude API, with the API key LS_CLAUDE_API_KEY. The search text, the user's
-#           camera names and the pictures of checked results go to Anthropic; no GPU memory is
-#           needed for it here. LS_CLAUDE_MODEL names another model than the LLM service's default.
-#   none    no language model: search by look only.
-# local and remote, their names on 2026-11-29 and 2026-11-30, still mean ollama and claude.
+# LS_LLM_PROVIDER chooses:
+#   ollama      an Ollama server. LS_OLLAMA_URL is its address: local (or empty) for this box, where
+#               the installer runs a stock Ollama (compose.local-model.yaml in the acumen-ls image)
+#               and pulls the model into it; or another machine's, http://<host>:<port> (an address
+#               alone means http://<address>:11434, Ollama's port), where the site pulls the model
+#               itself and the installer only checks that it is there. The search text and the
+#               pictures stay on the site, but cross the network in clear to a server elsewhere over
+#               http://. On this box the model takes up to about 8 GB of GPU memory while in use.
+#   claude      the Claude API. The search text, the user's camera names and the pictures of checked
+#               results go to Anthropic; no GPU memory is needed for it here.
+#   openrouter  OpenRouter: the same, but they go to OpenRouter and to the company that runs the model.
+#   none        no language model: search by look only.
+# claude and openrouter take the API key LS_LLM_API_KEY, the model LS_LLM_MODEL (the installer lists
+# the models, with a price tier) and how much the model thinks, LS_LLM_EFFORT. A key, a model and
+# an effort belong to one provider: another provider does not keep them.
 # When it is not set, the installer asks, offering what is installed now (Ollama on this box for
 # a new installation); with no terminal to ask on, it keeps what is installed now. The
 # compose.yaml the last run wrote holds the choice, the address, the model and the API key.
 
 # A value of the compose.yaml the last run wrote ("" when it has none).
 installed_value() {
-    sed -n "s/^ *$1: *[\"']\{0,1\}\([^\"']*\)[\"']\{0,1\} *\$/\1/p" "$PRODUCT_HOME/compose.yaml" 2>/dev/null | head -n 1
+    # YAML writes "'" as "''" in single quotes; compose.yaml writes "$" as "$$". A comment may follow.
+    sed -n "s/^ *$1: *//p" "$PRODUCT_HOME/compose.yaml" 2>/dev/null | head -n 1 | sed \
+        -e "/^'/{ s/^'\(\(''\|[^']\)*\)'.*/\1/; s/''/'/g; b dollars" -e '}' \
+        -e '/^"/{ s/^"\([^"]*\)".*/\1/; b dollars' -e '}' \
+        -e 's/^#.*//; s/ #.*//; s/ *$//' \
+        -e ': dollars' -e 's/\$\$/$/g'
 }
 
 # One answer read from the terminal; with "hidden", without showing it.
@@ -203,13 +235,174 @@ ask() {
     fi
 }
 
-# A language model choice under its name (local and remote under their new ones); empty for none of them.
+# A language model choice under its name; empty for none of them.
 language_model_choice() {
     case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-        ollama|local) echo ollama ;;
-        claude|remote) echo claude ;;
+        ollama) echo ollama ;;
+        claude) echo claude ;;
+        openrouter) echo openrouter ;;
         none) echo none ;;
     esac
+}
+
+# The list of models is read from the provider, not from an image: no question waits for a pull.
+
+# The content of the URL $1, asked for with the headers $2 and $3. They may hold a key, so they are
+# not on the command line; wget takes them only from a file, which only its owner can read.
+fetch() {
+    if command -v curl >/dev/null 2>&1; then
+        printf 'header = "%s"\nheader = "%s"\n' "$(printf '%s' "$2" | sed 's/[\\"]/\\&/g')" "$3" \
+            | curl -fsS --max-time 20 -K - "$1"
+    else
+        LM_WGETRC=$(mktemp) || return 1
+        printf 'header = %s\nheader = %s\n' "$2" "$3" > "$LM_WGETRC"
+        if wget -q -T 20 -t 1 -O - --config="$LM_WGETRC" "$1"; then
+            rm -f "$LM_WGETRC"
+        else
+            rm -f "$LM_WGETRC"
+            return 1
+        fi
+    fi
+}
+
+# The default model of a provider (acumen-ls has the same one), the models the search was evaluated
+# with (acumen-ls README, Evaluation), and what the Claude API's models cost, which its list does
+# not tell: US dollars per million tokens, in and out (Anthropic's prices, 2026-11-03).
+OPENROUTER_MODEL=nvidia/nemotron-3.5-super-vl:free
+OPENROUTER_EVALUATED="anthropic/claude-haiku-5.5 anthropic/claude-sonnet-5.5 anthropic/claude-opus-5.5 qwen/qwen3-vl-8b-instruct"
+CLAUDE_MODEL=claude-haiku-5-5
+CLAUDE_EVALUATED="claude-haiku-5-5 claude-sonnet-5-5 claude-opus-5-5"
+CLAUDE_PRICES="claude-haiku-5-5 0.10 0.50 claude-haiku-4-5 1 5 claude-sonnet-5-5 2 10 claude-sonnet-5 2 10
+    claude-sonnet-4-6 3 15 claude-opus-5-5 4 20 claude-opus-5 5 25 claude-opus-4-8 5 25 claude-opus-4-7 5 25
+    claude-opus-4-6 5 25 claude-fable-5-2 8 40 claude-fable-5-1 10 50 claude-fable-5 10 50"
+
+# The provider's models (JSON on the standard input) the LLM service can use: those that read
+# pictures, answer in text and keep to a JSON schema. One a line, between tabs: shown first (1 or
+# 0), id, price tier and note. The default comes first, then the other models shown first, then the
+# rest; each part from cheap to dear.
+read_models() {
+    LC_ALL=C awk -v provider="$LS_LLM_PROVIDER" -v default_model="$1" -v evaluated="$2" -v prices="$(echo $3)" '
+        BEGIN {
+            # The quotes split the text: every second piece is inside a string.
+            RS = "\""
+            paid_default = default_model
+            sub(/:free$/, "", paid_default)
+            count = split(evaluated, name, " ")
+            for (i = 1; i <= count; i++) is_evaluated[name[i]] = 1
+            count = split(prices, name, " ")
+            for (i = 1; i + 2 <= count; i += 3) { claude_in[name[i]] = name[i + 1]; claude_out[name[i]] = name[i + 2] }
+        }
+        function value(v,    path, i) {
+            for (i = 1; i <= depth; i++) if (type[i] == "{") path = path "." key[i]
+            if (path == ".data.id") id = v
+            else if (path == ".data.architecture.input_modalities") { if (v == "image") pictures = 1 }
+            else if (path == ".data.architecture.output_modalities") outputs = outputs v " "
+            else if (path == ".data.supported_parameters") { if (v == "structured_outputs") schema = 1 }
+            else if (path == ".data.pricing.prompt") price_in = v
+            else if (path == ".data.pricing.completion") price_out = v
+            else if (path == ".data.capabilities.image_input.supported" || path == ".data.capabilities.structured_outputs.supported") { if (v == "false") cannot = 1 }
+        }
+        # US dollars per million tokens; -1 when there is no price, or a varying one.
+        function million(v) { return v !~ /^[0-9.]/ ? -1 : v * 1000000 }
+        function model(    price_a, price_b, cost, tier, first) {
+            if (id == "" || cannot) return
+            if (provider == "openrouter") {
+                # Left out: batch prices, names that stand for the newest model, and routers that pick one.
+                if (id ~ /^~/ || id ~ /^openrouter\// || id ~ /:batch$/ || !pictures || outputs != "text " || !schema) return
+                price_a = million(price_in); price_b = million(price_out)
+            } else {
+                price_a = id in claude_in ? claude_in[id] + 0 : -1; price_b = id in claude_out ? claude_out[id] + 0 : -1
+            }
+            # What the tier goes by: US dollars for 1,000 searches of 4,000 tokens in and 400 out.
+            cost = price_a < 0 || price_b < 0 ? -1 : (4000 * price_a + 400 * price_b) / 1000
+            if (cost < 0) tier = "unknown"
+            else if (price_a == 0 && price_b == 0) tier = "FREE"
+            else tier = cost < 1 ? "low" : cost < 5 ? "medium" : cost < 20 ? "high" : "very high"
+            first = tier == "FREE" || id in is_evaluated || id == default_model || id == paid_default
+            printf "%d%d%d%014.6f\t%s\t%d\t%s\t%s\t%s\n", id != default_model, !first, cost < 0, cost < 0 ? 0 : cost, id, \
+                first, id, tier, (id in is_evaluated ? "evaluated" : "")
+        }
+        # A name or a value that has ended.
+        function token(v) {
+            if (type[depth] == "{" && want_key[depth]) { key[depth] = v; want_key[depth] = 0 } else value(v)
+        }
+        function word_end() { if (word != "") token(word); word = "" }
+        inside {
+            text = text $0
+            # A quote after an odd number of backslashes is part of the string.
+            if (match($0, /\\+$/) && RLENGTH % 2) { text = text "\""; next }
+            gsub(/\\\//, "/", text)
+            token(text); inside = 0
+            next
+        }
+        {
+            for (at = 1; at <= length($0); at++) {
+                c = substr($0, at, 1)
+                if (c == "{" || c == "[") {
+                    depth++; type[depth] = c; want_key[depth] = (c == "{"); key[depth] = ""
+                    if (depth == 3) { id = outputs = price_in = price_out = ""; pictures = schema = cannot = 0 }
+                } else if (c == "}" || c == "]") {
+                    word_end()
+                    if (depth == 3 && key[1] == "data") model()
+                    depth--
+                } else if (c == ",") { word_end(); want_key[depth] = (type[depth] == "{") }
+                else if (c != ":" && c !~ /[ \t\r\n]/) word = word c
+            }
+            inside = 1; text = ""
+        }
+    ' | LC_ALL=C sort | cut -f 3-
+}
+
+list_models() {
+    case "$LS_LLM_PROVIDER" in
+        openrouter)
+            LM_JSON=$(fetch https://openrouter.ai/api/v1/models "accept: application/json" "accept-language: en") || return 1
+            printf '%s' "$LM_JSON" | read_models "$OPENROUTER_MODEL" "$OPENROUTER_EVALUATED" "" ;;
+        claude)
+            LM_JSON=$(fetch "https://api.anthropic.com/v1/models?limit=1000" "x-api-key: $LM_KEY" "anthropic-version: 2023-06-01") || return 1
+            printf '%s' "$LM_JSON" | read_models "$CLAUDE_MODEL" "$CLAUDE_EVALUATED" "$CLAUDE_PRICES" ;;
+    esac
+}
+
+# The model, picked from the provider's list: LM_REMOTE_MODEL. $1 is the installed one, if any.
+pick_model() {
+    LM_LIST=$(list_models 2>/dev/null) || LM_LIST=
+    if [ -z "$LM_LIST" ]; then
+        echo "The list of models could not be read. Type a model's full name, or Enter for ${1:-the default one}." >/dev/tty
+        ask "Model [${1:-default}]: "
+        LM_REMOTE_MODEL=${ASKED:-$1}
+        return 0
+    fi
+    LM_DEFAULT=${1:-$(printf '%s\n' "$LM_LIST" | head -n 1 | cut -f 2)}
+    LM_SHOWN=$(printf '%s\n' "$LM_LIST" | grep '^1' || true)
+    [ -n "$LM_SHOWN" ] || LM_SHOWN=$(printf '%s\n' "$LM_LIST" | head -n 10)
+    if [ "$LS_LLM_PROVIDER" = openrouter ]; then
+        printf '%s\n' \
+            "What is sent goes to OpenRouter and to the company that runs the model, which may keep it." \
+            "Free models share 50 requests a day (1,000 once the account has bought \$10 of credit)." >/dev/tty
+    fi
+    LM_REMOTE_MODEL=
+    while [ -z "$LM_REMOTE_MODEL" ]; do
+        printf '%s\n' "     Model                                         Price" >/dev/tty
+        printf '%s\n' "$LM_SHOWN" | awk -F '\t' '{ printf "%3d) %-45s %-10s %s\n", NR, $2, $3, $4 }' >/dev/tty
+        ask "Model: a number, a word to search all $(printf '%s\n' "$LM_LIST" | wc -l | tr -d ' ') models, or Enter for ${LM_DEFAULT}: "
+        case "$ASKED" in
+            "") LM_REMOTE_MODEL=$LM_DEFAULT ;;
+            *[!0-9]*)
+                # A full name, else the models whose names hold the word.
+                LM_REMOTE_MODEL=$(printf '%s\n' "$LM_LIST" | WORD="$ASKED" awk -F '\t' '$2 == ENVIRON["WORD"] { print $2 }')
+                [ -z "$LM_REMOTE_MODEL" ] || break
+                LM_FOUND=$(printf '%s\n' "$LM_LIST" | WORD="$ASKED" awk -F '\t' 'index(tolower($2), tolower(ENVIRON["WORD"]))')
+                if [ -n "$LM_FOUND" ]; then
+                    LM_SHOWN=$LM_FOUND
+                else
+                    echo "No model has '${ASKED}' in its name." >/dev/tty
+                fi ;;
+            *)
+                LM_REMOTE_MODEL=$(printf '%s\n' "$LM_SHOWN" | sed -n "${ASKED}p" 2>/dev/null | cut -f 2)
+                [ -n "$LM_REMOTE_MODEL" ] || echo "There is no model ${ASKED}." >/dev/tty ;;
+        esac
+    done
 }
 
 # An Ollama server's address as the LLM service takes it, http(s)://<host>:<port>, or empty for
@@ -228,55 +421,46 @@ ollama_address() {
 LM_INSTALLED=
 LM_URL_INSTALLED=
 if [ "$LS_INSTALLED" = yes ]; then
-    case "$(installed_value ACUMEN_LS_LANGUAGE_MODEL)" in
-        ollama)
-            LM_INSTALLED=ollama
-            LM_URL_INSTALLED=$(installed_value ACUMEN_LS_OLLAMA_URL) ;;
-        claude) LM_INSTALLED=claude ;;
-        *)
-            if grep -qx '  language-model:' "$PRODUCT_HOME/compose.yaml" 2>/dev/null \
-                    || [ "$(installed_value ACUMEN_LS_OLLAMA_SERVE)" = on ]; then
-                # An older LLM service, with Ollama behind a language model service or in its own container.
-                LM_INSTALLED=ollama
-            else
-                LM_INSTALLED=none
-            fi ;;
-    esac
+    LM_INSTALLED=$(language_model_choice "$(installed_value ACUMEN_LS_LLM_PROVIDER)")
+    LM_INSTALLED=${LM_INSTALLED:-none}
+    [ "$LM_INSTALLED" != ollama ] || LM_URL_INSTALLED=$(installed_value ACUMEN_LS_OLLAMA_URL)
 fi
 
 if [ "$INSTALL_LS" = yes ]; then
     LM_OFFERED=${LM_INSTALLED:-ollama}
-    if [ -n "$LS_LANGUAGE_MODEL" ]; then
-        LM_CHOICE=$(language_model_choice "$LS_LANGUAGE_MODEL")
+    if [ -n "$LS_LLM_PROVIDER" ]; then
+        LM_CHOICE=$(language_model_choice "$LS_LLM_PROVIDER")
         if [ -z "$LM_CHOICE" ]; then
-            echo "LS_LANGUAGE_MODEL must be ollama, claude or none, not '${LS_LANGUAGE_MODEL}'." >&2
+            echo "LS_LLM_PROVIDER must be ollama, claude, openrouter or none, not '${LS_LLM_PROVIDER}'." >&2
             exit 1
         fi
-        LS_LANGUAGE_MODEL=$LM_CHOICE
+        LS_LLM_PROVIDER=$LM_CHOICE
     elif ( : </dev/tty ) 2>/dev/null; then
         printf '%s\n' \
             "The LLM service's language model reads plain-language searches and checks results:" \
-            "  ollama  an Ollama server, on this box or another machine on your network. The search" \
-            "          text and the pictures stay on your network. On this box it takes up to 8 GB of" \
-            "          GPU memory while in use, and about 9 GB to download (Ollama, the model)." \
-            "  claude  the Claude API, with an Anthropic API key. The search text, the camera names" \
-            "          and the pictures of checked results go to Anthropic." \
-            "  none    none: the Review page searches by how objects look only." >/dev/tty
-        LS_LANGUAGE_MODEL=
-        while [ -z "$LS_LANGUAGE_MODEL" ]; do
-            ask "Language model: ollama, claude or none? [${LM_OFFERED}] "
-            LS_LANGUAGE_MODEL=$(language_model_choice "${ASKED:-$LM_OFFERED}")
-            [ -n "$LS_LANGUAGE_MODEL" ] || echo "Please answer ollama, claude or none." >/dev/tty
+            "  ollama      an Ollama server, on this box or another machine on your network. The search" \
+            "              text and the pictures stay on your network. On this box it takes up to 8 GB of" \
+            "              GPU memory while in use, and about 9 GB to download (Ollama, the model)." \
+            "  claude      the Claude API, with an Anthropic API key. The search text, the camera names" \
+            "              and the pictures of checked results go to Anthropic." \
+            "  openrouter  OpenRouter, with its API key: models of many companies, some free. The same" \
+            "              goes to OpenRouter and to the company that runs the model." \
+            "  none        none: the Review page searches by how objects look only." >/dev/tty
+        LS_LLM_PROVIDER=
+        while [ -z "$LS_LLM_PROVIDER" ]; do
+            ask "Language model: ollama, claude, openrouter or none? [${LM_OFFERED}] "
+            LS_LLM_PROVIDER=$(language_model_choice "${ASKED:-$LM_OFFERED}")
+            [ -n "$LS_LLM_PROVIDER" ] || echo "Please answer ollama, claude, openrouter or none." >/dev/tty
         done
     else
-        LS_LANGUAGE_MODEL=$LM_OFFERED
-        echo "LS_LANGUAGE_MODEL is not set and there is no terminal to ask on: language model ${LS_LANGUAGE_MODEL}."
+        LS_LLM_PROVIDER=$LM_OFFERED
+        echo "LS_LLM_PROVIDER is not set and there is no terminal to ask on: language model ${LS_LLM_PROVIDER}."
     fi
 fi
 
 # Ollama: the server's address (LM_URL, empty for this box), as given, else as installed.
 LM_URL=
-if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = ollama ]; then
+if [ "$INSTALL_LS" = yes ] && [ "$LS_LLM_PROVIDER" = ollama ]; then
     [ "$LM_INSTALLED" = ollama ] || LM_URL_INSTALLED=
     if [ "${LS_OLLAMA_URL+set}" = set ]; then
         if ! LM_URL=$(ollama_address "$LS_OLLAMA_URL"); then
@@ -295,33 +479,358 @@ if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = ollama ]; then
     fi
 fi
 
-# The Claude API: the key (LM_KEY) and the model, each as given, else as installed. An
-# installation of 2026-11-30 kept the key in a file of its own, secrets/ls/claude-api-key.
+# The Claude API and OpenRouter: the key (LM_KEY), the model (LM_REMOTE_MODEL) and the effort
+# (LM_EFFORT), each as given, else as installed with the same provider. Empty model and effort:
+# the LLM service's defaults.
 LM_KEY=
-if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = claude ]; then
-    LM_KEY_INSTALLED=$(installed_value ACUMEN_LS_CLAUDE_API_KEY)
-    if [ -z "$LM_KEY_INSTALLED" ] && [ "$LM_INSTALLED" = claude ]; then
-        LM_KEY_INSTALLED=$($SUDO cat "$PRODUCT_HOME/secrets/ls/claude-api-key" 2>/dev/null || true)
+LM_REMOTE_MODEL=
+LM_EFFORT=
+case "$LS_LLM_PROVIDER" in
+    claude) LM_NAME="the Claude API"; LM_KEY_NAME="Anthropic API key" ;;
+    openrouter) LM_NAME=OpenRouter; LM_KEY_NAME="OpenRouter API key" ;;
+    *) LM_NAME= ;;
+esac
+if [ "$INSTALL_LS" = yes ] && [ -n "$LM_NAME" ]; then
+    LM_KEY_INSTALLED=
+    LM_MODEL_INSTALLED=
+    LM_EFFORT_INSTALLED=
+    if [ "$LM_INSTALLED" = "$LS_LLM_PROVIDER" ]; then
+        LM_KEY_INSTALLED=$(installed_value ACUMEN_LS_LLM_API_KEY)
+        LM_MODEL_INSTALLED=$(installed_value ACUMEN_LS_LLM_MODEL)
+        LM_EFFORT_INSTALLED=$(installed_value ACUMEN_LS_LLM_EFFORT)
     fi
-    LM_KEY=$LS_CLAUDE_API_KEY
+    LM_KEY=$LS_LLM_API_KEY
     if [ -z "$LM_KEY" ] && ( : </dev/tty ) 2>/dev/null; then
         if [ -n "$LM_KEY_INSTALLED" ]; then
-            ask "Anthropic API key for the Claude API [Enter keeps the installed one]: " hidden
+            ask "${LM_KEY_NAME} [Enter keeps the installed one]: " hidden
         else
             ASKED=
             while [ -z "$ASKED" ]; do
-                ask "Anthropic API key for the Claude API: " hidden
+                ask "${LM_KEY_NAME}: " hidden
             done
         fi
         LM_KEY=$ASKED
     fi
     LM_KEY=${LM_KEY:-$LM_KEY_INSTALLED}
     if [ -z "$LM_KEY" ]; then
-        echo "The Claude API needs LS_CLAUDE_API_KEY, an Anthropic API key." >&2
+        echo "LS_LLM_PROVIDER=${LS_LLM_PROVIDER} needs LS_LLM_API_KEY, an ${LM_KEY_NAME}." >&2
         exit 1
     fi
-    LS_CLAUDE_MODEL=${LS_CLAUDE_MODEL-$(installed_value ACUMEN_LS_CLAUDE_MODEL)}
-    export LS_CLAUDE_MODEL
+    LM_EFFORT=${LS_LLM_EFFORT-$LM_EFFORT_INSTALLED}
+    case "${LS_LLM_PROVIDER}:${LM_EFFORT}" in
+        *:|*:low|*:medium|*:high|*:xhigh|*:max|openrouter:none) ;;
+        *)
+            echo "LS_LLM_EFFORT must be low, medium, high, xhigh, max or, with openrouter, none, not '${LM_EFFORT}'." >&2
+            exit 1 ;;
+    esac
+    if [ "${LS_LLM_MODEL+set}" = set ]; then
+        LM_REMOTE_MODEL=$LS_LLM_MODEL
+    elif ( : </dev/tty ) 2>/dev/null; then
+        pick_model "$LM_MODEL_INSTALLED"
+    else
+        LM_REMOTE_MODEL=$LM_MODEL_INSTALLED
+    fi
+fi
+
+LS_CONTAINER="${PRODUCT_NAME}-ls"
+OLLAMA_CONTAINER="${PRODUCT_NAME}-ollama"
+image_env() {
+    $SUDO docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$LS_IMAGE" | sed -n "s/^$1=//p"
+}
+# Ollama on this box: the model, pulled into Ollama's volume, of the build the search was
+# evaluated with. A pull that fails leaves the rest running: natural-language search reads no
+# text until the model is there. With the containers not started, the command to pull it later.
+pull_ollama_model() {
+    if [ "$INSTALL_LS" = yes ] && [ "$LS_LLM_PROVIDER" = ollama ] && [ -z "$LM_URL" ]; then
+        # The image names the model and its evaluated build.
+        LM_MODEL=$(image_env ACUMEN_LS_OLLAMA_MODEL)
+        LM_DIGEST=$(image_env ACUMEN_LS_OLLAMA_MODEL_DIGEST)
+        if [ "$START_CONTAINERS" = no ]; then
+            echo "Then pull the language model into Ollama (about 6 GB the first time); natural-language search reads" \
+                 "no text until it is there:"
+            echo "  ${SUDO:+$SUDO }docker exec ${OLLAMA_CONTAINER} ollama pull ${LM_MODEL}"
+        else
+            for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+                $SUDO docker exec "$OLLAMA_CONTAINER" ollama list >/dev/null 2>&1 && break
+                sleep 2
+            done
+            echo "Pulling the language model ${LM_MODEL} into Ollama (about 6 GB the first time)..."
+            if $SUDO docker exec "$OLLAMA_CONTAINER" ollama pull "$LM_MODEL"; then
+                LM_ID=$($SUDO docker exec "$OLLAMA_CONTAINER" ollama list | awk -v model="$LM_MODEL" '$1 == model { print $2 }')
+                case "$LM_DIGEST" in
+                    "$LM_ID"*) ;;
+                    *) echo "Warning: Ollama holds another build of ${LM_MODEL} (${LM_ID}) than the one the search was" \
+                            "evaluated with ($(printf '%.12s' "$LM_DIGEST")): its answers may differ." ;;
+                esac
+            else
+                echo "Warning: the language model could not be pulled. Natural-language search reads no text until it is:" \
+                     "run '$SUDO docker exec ${OLLAMA_CONTAINER} ollama pull ${LM_MODEL}'." >&2
+            fi
+        fi
+    fi
+}
+
+# A language model elsewhere, the Claude API, OpenRouter or Ollama on another machine: whether it
+# answers and has the model, as the LLM service itself finds out (its /health), so the key never
+# appears on a command line. The installer only checks: the LLM service asks again on each call.
+LM_HEALTH='import json, urllib.request
+part = json.load(urllib.request.urlopen("http://127.0.0.1:8770/health", timeout=5))["languageModel"]
+if part["ready"]:
+    print("ready", part.get("model", ""), part.get("warning", ""), sep="\t")
+else:
+    print(part.get("detail") or part.get("state"))'
+check_language_model() {
+    if [ "$INSTALL_LS" = yes ] && [ "$START_CONTAINERS" = yes ] && [ "$LS_LLM_PROVIDER" != none ] \
+            && { [ -n "$LM_NAME" ] || [ -n "$LM_URL" ]; }; then
+        if [ -n "$LM_NAME" ]; then
+            LM_WHERE=$LM_NAME
+        else
+            LM_WHERE="the Ollama server at ${LM_URL}"
+        fi
+        LM_STATE=
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
+            LM_STATE=$($SUDO docker exec "$LS_CONTAINER" python -c "$LM_HEALTH" 2>/dev/null) && break
+            sleep 2
+        done
+        case "$LM_STATE" in
+            "") echo "Warning: the LLM service did not answer, so ${LM_WHERE} is not checked yet." >&2 ;;
+            ready*)
+                LM_READY_MODEL=$(printf '%s\n' "$LM_STATE" | cut -f2)
+                LM_WARNING=$(printf '%s\n' "$LM_STATE" | cut -f3)
+                if [ -n "$LM_NAME" ]; then
+                    echo "The API key works with ${LM_NAME}; the model is ${LM_READY_MODEL}."
+                else
+                    echo "The Ollama server at ${LM_URL} answers and has the model ${LM_READY_MODEL}."
+                fi
+                [ -z "$LM_WARNING" ] || echo "Warning: ${LM_WARNING}" >&2 ;;
+            *) echo "Warning: ${LM_WHERE} cannot answer yet: ${LM_STATE}" >&2 ;;
+        esac
+    fi
+}
+
+# The last question: pull the images and start the containers, or only write the answers.
+if [ "$START_CONTAINERS" = ask ] && ( : </dev/tty ) 2>/dev/null; then
+    if [ -e "$PRODUCT_HOME/compose.yaml" ]; then
+        printf '%s\n' \
+            "With yes, the images are pulled, the running Acumen containers, if any, stop and the new ones" \
+            "start: cameras, recording and analytics stop until they are back. With no, the answers are" \
+            "written to ${PRODUCT_HOME}/compose.yaml; nothing is pulled, stopped or started." >/dev/tty
+    fi
+    START_CONTAINERS=
+    while [ -z "$START_CONTAINERS" ]; do
+        ask "Pull the images and start the containers? [Y/n] "
+        START_CONTAINERS=$(yes_or_no "${ASKED:-yes}")
+        [ -n "$START_CONTAINERS" ] || echo "Please answer yes or no." >/dev/tty
+    done
+elif [ "$START_CONTAINERS" = ask ]; then
+    START_CONTAINERS=yes
+fi
+
+# No: the LLM service added to the compose.yaml that is there, changed in it or removed from it. Only
+# its own lines change, and where acumen-ms finds it.
+
+# Sets $2 of the service $1 to $3 in compose.yaml.new. With "add", a service without the line gets it;
+# else it must be there: the LLM service's compose.yaml has all its settings, empty or not.
+set_environment() {
+    LM_LINE="      $2: '$(printf '%s' "$3" | sed "s/'/''/g; s/\\$/\$\$/g")'" KEY="$2:" ADD="$4" awk -v service="  $1:" '
+        # The file is read twice: first for whether the line is there.
+        FNR == 1 { pass++; services = found = environment = 0 }
+        /^[^ #]/ { services = ($0 == "services:"); found = 0; environment = 0 }
+        services && /^  [^ #]/ { found = ($0 == service); environment = 0 }
+        found && /^    [^ #]/ { environment = ($0 == "    environment:") }
+        pass == 1 { if (environment && $1 == ENVIRON["KEY"]) there = 1; next }
+        environment && $1 == ENVIRON["KEY"] { print ENVIRON["LM_LINE"]; done = 1; next }
+        { print }
+        environment && $0 == "    environment:" && !there && ENVIRON["ADD"] == "add" { print ENVIRON["LM_LINE"]; done = 1 }
+        END { exit !done }
+    ' compose.yaml.new compose.yaml.new > compose.yaml.tmp || return 1
+    cat compose.yaml.tmp > compose.yaml.new
+}
+
+# A setting of the installed LLM service, changed when it differs; $1 names it for the user.
+LM_CHANGED=no
+change_setting() {
+    LM_OLD=$(installed_value "$2")
+    [ "$LM_OLD" != "$3" ] || return 0
+    LM_CHANGED=yes
+    if [ "$1" = "API key" ]; then
+        if [ -n "$3" ]; then echo "  API key: changed"; else echo "  API key: removed"; fi
+    else
+        echo "  $1: ${LM_OLD:-(default)} -> ${3:-(default)}"
+    fi
+    if ! set_environment assistant "$2" "$3"; then
+        echo "$2 is not in the LLM service's environment in ${PRODUCT_HOME}/compose.yaml, which stays as it is." >&2
+        exit 1
+    fi
+}
+
+# Where acumen-ms finds the LLM service ($1); empty turns natural-language search off there.
+set_ms_address() {
+    [ -n "$MS_HERE" ] || return 0
+    if ! set_environment management ACUMEN_LS_URL "$1" add; then
+        echo "acumen-ms has no environment in ${PRODUCT_HOME}/compose.yaml, which stays as it is." >&2
+        exit 1
+    fi
+}
+
+# The lines of a section (services or volumes) of the compose file on standard input.
+section() {
+    awk -v section="$1:" '/^[^ #]/ { found = ($0 == section); next } found { print }'
+}
+
+# A compose file the acumen-ls image carries, to a file here. No image is pulled for it.
+image_file() {
+    if ! $SUDO docker run --rm --pull never --entrypoint=cat "$LS_IMAGE" "/opt/aicuda/acumen-ls/$1" > "$2"; then
+        echo "The LLM service's image ${LS_IMAGE}, which has the settings to add, is not on this box or cannot be read:" \
+             "${PRODUCT_HOME}/compose.yaml stays as it is. Answer yes to pull it." >&2
+        exit 1
+    fi
+}
+
+# Adds the services and volumes of the compose files $@ to compose.yaml.new. A service timescaledb
+# in them only stands for the installed one.
+add_services() {
+    LM_PROJECT=$(sed -n 's/^name: *//p' compose.yaml | head -n 1)
+    LM_FILES=
+    for LM_FILE in "$@"; do LM_FILES="$LM_FILES -f $LM_FILE"; done
+    LM_ADDED=$($SUDO $COMPOSE ${LM_PROJECT:+-p "$LM_PROJECT"} $LM_FILES config)
+    SERVICES=$(printf '%s\n' "$LM_ADDED" | section services | awk '/^  [^ ]/ { skip = ($0 == "  timescaledb:") } !skip') \
+    VOLUMES=$(printf '%s\n' "$LM_ADDED" | section volumes) awk '
+        { print }
+        $0 == "services:" { print ENVIRON["SERVICES"] }
+        $0 == "volumes:" { volumes = 1; if (ENVIRON["VOLUMES"] != "") print ENVIRON["VOLUMES"] }
+        END { if (!volumes && ENVIRON["VOLUMES"] != "") { print "volumes:"; print ENVIRON["VOLUMES"] } }
+    ' compose.yaml.new > compose.yaml.tmp
+    cat compose.yaml.tmp > compose.yaml.new
+}
+
+# Removes the service $1, and the volume of that name, from compose.yaml.new. Docker keeps the volume.
+remove_service() {
+    awk -v service="  $1:" '
+        /^[^ #]/ { section = $0; found = 0 }
+        (section == "services:" || section == "volumes:") && /^  [^ #]/ { found = (index($0, service) == 1) }
+        !found { print }
+    ' compose.yaml.new > compose.yaml.tmp
+    cat compose.yaml.tmp > compose.yaml.new
+}
+
+# The LLM service, with its language model, added to compose.yaml as an installation has it.
+add_llm_service() {
+    image_file compose.yaml "$LS_YAML"
+    if ! grep -q 'ACUMEN_LS_LLM_PROVIDER' "$LS_YAML"; then
+        echo "The image ${LS_IMAGE} is too old for these settings: ${PRODUCT_HOME}/compose.yaml stays as it is." >&2
+        exit 1
+    fi
+    sed -i '/^name:/d' "$LS_YAML"
+    export LS_LLM_PROVIDER LS_OLLAMA_URL="$LM_URL"
+    export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_REMOTE_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
+    cat > "$DEPS_YAML" <<'EOF'
+services:
+  timescaledb:
+    image: timescaledb
+    network_mode: host
+  assistant:
+    depends_on:
+      timescaledb:
+        condition: service_healthy
+        required: true
+EOF
+    if [ "$LM_OLLAMA_WANTED" = yes ]; then
+        image_file compose.local-model.yaml "$LS_LOCAL_YAML"
+        add_services "$LS_YAML" "$LS_LOCAL_YAML" "$DEPS_YAML"
+    else
+        add_services "$LS_YAML" "$DEPS_YAML"
+    fi
+    set_ms_address http://127.0.0.1:8770/mcp
+}
+
+if [ "$START_CONTAINERS" = no ]; then
+    if [ ! -e "$PRODUCT_HOME/compose.yaml" ]; then
+        echo "There is no ${PRODUCT_HOME}/compose.yaml to write the answers to: answer yes to install Acumen." >&2
+        exit 1
+    fi
+    if [ "${LS_INSTALLED}:${INSTALL_LS}" = yes:yes ] && ! grep -q '^      ACUMEN_LS_LLM_PROVIDER:' "$PRODUCT_HOME/compose.yaml"; then
+        echo "The LLM service in ${PRODUCT_HOME}/compose.yaml is too old for these settings: answer yes to upgrade it." >&2
+        exit 1
+    fi
+    cd "$PRODUCT_HOME"
+    # The images and the containers as compose.yaml has them. An LLM service that is not in it yet
+    # comes with acumen-as's version, from where acumen-as came.
+    MS_HERE=$(service_value management image)
+    if [ "$LS_INSTALLED" = yes ]; then
+        LS_IMAGE=$(service_value assistant image)
+        LS_CONTAINER=$(service_value assistant container_name)
+        PRODUCT_NAME=${LS_CONTAINER%-ls}
+    else
+        AS_IMAGE=$(service_value analytics image)
+        case "${LS_IMAGE_GIVEN}:${AS_IMAGE}" in
+            :*-as:*) LS_IMAGE="${AS_IMAGE%-as:*}-ls:${AS_IMAGE##*:}" ;;
+        esac
+        MS_CONTAINER=$(service_value management container_name)
+        [ -z "$MS_CONTAINER" ] || PRODUCT_NAME=${MS_CONTAINER%-ms}
+        LS_CONTAINER="${PRODUCT_NAME}-ls"
+    fi
+    OLLAMA_CONTAINER="${PRODUCT_NAME}-ollama"
+    export LS_IMAGE PRODUCT_NAME
+
+    # The file holds the API key: the new one keeps its owner and mode.
+    cp -p compose.yaml compose.yaml.new
+    cp -p compose.yaml compose.yaml.tmp
+    LM_OLLAMA_HERE=no
+    [ -z "$(service_value ollama image)" ] || LM_OLLAMA_HERE=yes
+    LM_OLLAMA_WANTED=no
+    if [ "$INSTALL_LS" = yes ] && [ "$LS_LLM_PROVIDER" = ollama ] && [ -z "$LM_URL" ]; then
+        LM_OLLAMA_WANTED=yes
+    fi
+    echo "Changes:"
+    case "${LS_INSTALLED}:${INSTALL_LS}" in
+        yes:yes)
+            change_setting "Language model" ACUMEN_LS_LLM_PROVIDER "$LS_LLM_PROVIDER"
+            change_setting "Ollama server" ACUMEN_LS_OLLAMA_URL "$LM_URL"
+            change_setting "API key" ACUMEN_LS_LLM_API_KEY "$LM_KEY"
+            change_setting "Model" ACUMEN_LS_LLM_MODEL "$LM_REMOTE_MODEL"
+            change_setting "Effort" ACUMEN_LS_LLM_EFFORT "$LM_EFFORT"
+            case "${LM_OLLAMA_HERE}:${LM_OLLAMA_WANTED}" in
+                no:yes)
+                    LM_CHANGED=yes
+                    echo "  Ollama on this box: added"
+                    image_file compose.local-model.yaml "$LS_LOCAL_YAML"
+                    add_services "$LS_LOCAL_YAML" ;;
+                yes:no)
+                    LM_CHANGED=yes
+                    echo "  Ollama on this box: removed (its volume stays, with the model)"
+                    remove_service ollama ;;
+            esac ;;
+        no:yes)
+            LM_CHANGED=yes
+            echo "  LLM service (${LS_CONTAINER}): added"
+            echo "  Language model: ${LS_LLM_PROVIDER}${LM_REMOTE_MODEL:+, ${LM_REMOTE_MODEL}}${LM_URL:+, at ${LM_URL}}"
+            [ "$LM_OLLAMA_WANTED" = no ] || echo "  Ollama on this box: added"
+            add_llm_service ;;
+        yes:no)
+            LM_CHANGED=yes
+            echo "  LLM service (${LS_CONTAINER}): removed"
+            remove_service assistant
+            if [ "$LM_OLLAMA_HERE" = yes ]; then
+                echo "  Ollama on this box: removed (its volume stays, with the model)"
+                remove_service ollama
+            fi
+            set_ms_address "" ;;
+    esac
+    if [ "$LM_CHANGED" = no ]; then
+        echo "  none: ${PRODUCT_HOME}/compose.yaml stays as it is."
+        exit 0
+    fi
+    if ! $SUDO $COMPOSE -f compose.yaml.new config -q; then
+        echo "The changed file is not valid: ${PRODUCT_HOME}/compose.yaml stays as it is." >&2
+        exit 1
+    fi
+    cp -p compose.yaml compose.yaml.bak
+    mv compose.yaml.new compose.yaml
+    echo "Wrote ${PRODUCT_HOME}/compose.yaml; the file before the change is compose.yaml.bak. To use it:"
+    echo "  cd ${PRODUCT_HOME} && ${SUDO:+sudo }$COMPOSE up -d --remove-orphans"
+    [ "${LM_OLLAMA_HERE}:${LM_OLLAMA_WANTED}" != no:yes ] || pull_ollama_model
+    exit 0
 fi
 
 $SUDO mkdir -p "$VIDEOS_METADATA_DIR" "$TIMESCALEDB_METADATA_DIR" \
@@ -342,78 +851,40 @@ $SUDO find "$PRODUCT_HOME" -ignore_readdir_race -path "$PRODUCT_HOME/secrets" -p
 
 cd "$PRODUCT_HOME"
 
-# Each product's services, from the compose.yaml its image carries.
-echo "Start to pull the image ${MS_IMAGE}"
-$SUDO docker pull $MS_IMAGE \
-    || echo "Unable to pull the image ${MS_IMAGE}. Falling back to the local image."
+# The images, pulled after the last question, so that no question waits for a pull. Each product's
+# services come from the compose.yaml its image carries.
+pull_image() {
+    echo "Start to pull the image $1"
+    $SUDO docker pull "$1" || echo "Unable to pull the image $1. Falling back to the local image."
+}
+pull_image "$MS_IMAGE"
 $SUDO docker run --rm $MS_IMAGE cat /opt/aicuda/acumen-ms/compose.yaml > "$MS_YAML"
-echo "Start to pull the image ${AS_IMAGE}"
-$SUDO docker pull $AS_IMAGE \
-    || echo "Unable to pull the image ${AS_IMAGE}. Falling back to the local image."
+pull_image "$AS_IMAGE"
 $SUDO docker run --rm --entrypoint=cat $AS_IMAGE /opt/aicuda/acumen-as/compose.yaml > "$AS_YAML"
-echo "Start to pull the image ${SS_IMAGE}"
-$SUDO docker pull $SS_IMAGE \
-    || echo "Unable to pull the image ${SS_IMAGE}. Falling back to the local image."
+pull_image "$SS_IMAGE"
 $SUDO docker run --rm --entrypoint=cat $SS_IMAGE /opt/aicuda/acumen-ss/compose.yaml > "$SS_YAML"
 COMPOSE_FILES="-f $MS_YAML -f $AS_YAML -f $SS_YAML"
 if [ "$INSTALL_LS" = yes ]; then
-    echo "Start to pull the image ${LS_IMAGE}"
-    $SUDO docker pull $LS_IMAGE \
-        || echo "Unable to pull the image ${LS_IMAGE}. Falling back to the local image."
+    pull_image "$LS_IMAGE"
     $SUDO docker run --rm --entrypoint=cat $LS_IMAGE /opt/aicuda/acumen-ls/compose.yaml > "$LS_YAML"
     # Its file names the project ("name: acumen"); the project keeps the name of the
     # PRODUCT_HOME folder, as without the LLM service.
     sed -i '/^name:/d' "$LS_YAML"
     COMPOSE_FILES="$COMPOSE_FILES -f $LS_YAML"
     # The LLM service's language model. Ollama on this box: Ollama's service, from the image's
-    # compose.local-model.yaml, joins compose.yaml. Ollama on another machine, or the Claude API:
-    # its address, or its key, goes to the LLM service through its compose.yaml, for an image
-    # that takes them there (LS_OLLAMA_URL and LS_CLAUDE_API_KEY in that file). The image decides
-    # how the LLM service reaches the model: since 2026-11-30 through its connector (LS_LM in its
-    # compose.yaml); an image of 2026-11-29 through a language model service in front of Ollama
-    # (LS_LM_URL), which that same file adds, and with no Claude connector; an older one runs
-    # Ollama itself.
-    if grep -q 'ACUMEN_LS_LANGUAGE_MODEL' "$LS_YAML"; then
-        LS_CONNECTORS=yes
-    else
-        LS_CONNECTORS=no
+    # compose.local-model.yaml, joins compose.yaml. Ollama on another machine, the Claude API or
+    # OpenRouter: the address, or the key and the model, go to the LLM service through its
+    # compose.yaml, which interpolates the variables below.
+    if [ "$LS_LLM_PROVIDER" != none ] && ! grep -q 'ACUMEN_LS_LLM_PROVIDER' "$LS_YAML"; then
+        echo "Warning: this acumen-ls image is too old for LS_LLM_PROVIDER: it runs without a language model." >&2
+        echo "Install a newer acumen-ls image for LS_LLM_PROVIDER=${LS_LLM_PROVIDER}." >&2
+        LS_LLM_PROVIDER=none
     fi
-    if grep -q 'LS_CLAUDE_API_KEY' "$LS_YAML"; then
-        LS_TAKES_ADDRESS_AND_KEY=yes
-    else
-        LS_TAKES_ADDRESS_AND_KEY=no
-    fi
-    export LS_OLLAMA_URL= LS_CLAUDE_API_KEY=
-    if [ "$LS_LANGUAGE_MODEL" = ollama ] && [ -n "$LM_URL" ]; then
-        if [ "$LS_TAKES_ADDRESS_AND_KEY" = yes ]; then
-            export LS_LM=ollama LS_OLLAMA_URL="$LM_URL"
-        else
-            echo "Warning: this acumen-ls image takes Ollama on this box only: it runs without a language model." >&2
-            echo "Install a newer acumen-ls image for the Ollama server at ${LM_URL}." >&2
-            LS_LANGUAGE_MODEL=none
-            export LS_LM=none LS_LM_URL=
-        fi
-    elif [ "$LS_LANGUAGE_MODEL" = ollama ]; then
-        if ! $SUDO docker run --rm --entrypoint=cat $LS_IMAGE /opt/aicuda/acumen-ls/compose.local-model.yaml > "$LS_LOCAL_YAML" 2>/dev/null; then
-            echo "This acumen-ls image runs its language model itself: LS_LANGUAGE_MODEL does not apply to it."
-            LS_LANGUAGE_MODEL=
-        else
-            COMPOSE_FILES="$COMPOSE_FILES -f $LS_LOCAL_YAML"
-            if [ "$LS_CONNECTORS" = yes ]; then
-                export LS_LM=ollama
-            else
-                export LS_LM_URL=http://127.0.0.1:8771/mcp
-            fi
-        fi
-    elif [ "$LS_LANGUAGE_MODEL" = claude ] && [ "$LS_TAKES_ADDRESS_AND_KEY" = no ]; then
-        echo "Warning: this acumen-ls image cannot take the Claude API key from compose.yaml: it runs without a language model." >&2
-        echo "Install a newer acumen-ls image for LS_LANGUAGE_MODEL=claude." >&2
-        LS_LANGUAGE_MODEL=none
-        export LS_LM=none LS_LM_URL=
-    elif [ "$LS_LANGUAGE_MODEL" = claude ]; then
-        export LS_LM=claude LS_CLAUDE_API_KEY="$LM_KEY"
-    else
-        export LS_LM=none LS_LM_URL=
+    export LS_LLM_PROVIDER LS_OLLAMA_URL="$LM_URL"
+    export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_REMOTE_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
+    if [ "$LS_LLM_PROVIDER" = ollama ] && [ -z "$LM_URL" ]; then
+        $SUDO docker run --rm --entrypoint=cat $LS_IMAGE /opt/aicuda/acumen-ls/compose.local-model.yaml > "$LS_LOCAL_YAML"
+        COMPOSE_FILES="$COMPOSE_FILES -f $LS_LOCAL_YAML"
     fi
 fi
 
@@ -432,8 +903,9 @@ fi
 #   acumen-ls  assistant   timescaledb, healthy, before it starts: it searches the results.
 #                          The pictures acumen-as writes (MEDIA_ROOT, above) and the table
 #                          acumen-as's migration makes: it retries until the table is there.
-#                          Its language model (LS_LM): Ollama, on this box or another machine,
-#                          or the Claude API, asked again on each call, so Ollama may start later.
+#                          Its language model (LS_LLM_PROVIDER): Ollama, on this box or another
+#                          machine, the Claude API or OpenRouter, asked again on each call, so
+#                          Ollama may start later.
 #              ollama      (Ollama on this box): nothing from the others.
 if [ "$INSTALL_LS" = yes ]; then
     LS_URL=http://127.0.0.1:8770/mcp
@@ -471,86 +943,9 @@ mv compose.yaml.new compose.yaml
 # compose.yaml now.
 $SUDO rm -rf "$PRODUCT_HOME/secrets/ls"
 $SUDO rmdir "$PRODUCT_HOME/secrets" 2>/dev/null || true
-if [ "$START_CONTAINERS" = yes ]; then
-    $SUDO $COMPOSE down --remove-orphans
-    echo "Start containers..."
-    $SUDO $COMPOSE up -d
-else
-    echo "Wrote ${PRODUCT_HOME}/compose.yaml and started no container (START_CONTAINERS=no). To start them:"
-    echo "  cd ${PRODUCT_HOME} && ${SUDO:+$SUDO }$COMPOSE down --remove-orphans && ${SUDO:+$SUDO }$COMPOSE up -d"
-fi
+$SUDO $COMPOSE down --remove-orphans
+echo "Start containers..."
+$SUDO $COMPOSE up -d
 
-# Ollama on this box: the model, pulled into Ollama's volume, of the build the search was
-# evaluated with. A pull that fails leaves the rest running: natural-language search reads no
-# text until the model is there. With the containers not started, the command to pull it later.
-image_env() {
-    $SUDO docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$LS_IMAGE" | sed -n "s/^$1=//p"
-}
-if [ "$INSTALL_LS" = yes ] && [ "$LS_LANGUAGE_MODEL" = ollama ] && [ -z "$LM_URL" ]; then
-    # The image names the model and its evaluated build (an image of 2026-11-29: ACUMEN_LM_*).
-    LM_MODEL=$(image_env ACUMEN_LS_OLLAMA_MODEL)
-    LM_DIGEST=$(image_env ACUMEN_LS_OLLAMA_MODEL_DIGEST)
-    if [ -z "$LM_MODEL" ]; then
-        LM_MODEL=$(image_env ACUMEN_LM_MODEL)
-        LM_DIGEST=$(image_env ACUMEN_LM_MODEL_DIGEST)
-    fi
-    OLLAMA_CONTAINER="${PRODUCT_NAME}-ollama"
-    if [ "$START_CONTAINERS" = no ]; then
-        echo "Then pull the language model into Ollama (about 6 GB the first time); natural-language search reads" \
-             "no text until it is there:"
-        echo "  ${SUDO:+$SUDO }docker exec ${OLLAMA_CONTAINER} ollama pull ${LM_MODEL}"
-    else
-        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-            $SUDO docker exec "$OLLAMA_CONTAINER" ollama list >/dev/null 2>&1 && break
-            sleep 2
-        done
-        echo "Pulling the language model ${LM_MODEL} into Ollama (about 6 GB the first time)..."
-        if $SUDO docker exec "$OLLAMA_CONTAINER" ollama pull "$LM_MODEL"; then
-            LM_ID=$($SUDO docker exec "$OLLAMA_CONTAINER" ollama list | awk -v model="$LM_MODEL" '$1 == model { print $2 }')
-            case "$LM_DIGEST" in
-                "$LM_ID"*) ;;
-                *) echo "Warning: Ollama holds another build of ${LM_MODEL} (${LM_ID}) than the one the search was" \
-                        "evaluated with ($(printf '%.12s' "$LM_DIGEST")): its answers may differ." ;;
-            esac
-        else
-            echo "Warning: the language model could not be pulled. Natural-language search reads no text until it is:" \
-                 "run '$SUDO docker exec ${OLLAMA_CONTAINER} ollama pull ${LM_MODEL}'." >&2
-        fi
-    fi
-fi
-# A language model elsewhere, the Claude API or Ollama on another machine: whether it
-# answers and has the model, as the LLM service itself finds out (its /health), so the key never
-# appears on a command line. The installer only checks: the LLM service asks again on each call.
-LS_CONTAINER="${PRODUCT_NAME}-ls"
-LM_HEALTH='import json, urllib.request
-part = json.load(urllib.request.urlopen("http://127.0.0.1:8770/health", timeout=5))["languageModel"]
-if part["ready"]:
-    print("ready", part.get("model", ""), part.get("warning", ""), sep="\t")
-else:
-    print(part.get("detail") or part.get("state"))'
-if [ "$INSTALL_LS" = yes ] && [ "$START_CONTAINERS" = yes ] && { [ "$LS_LANGUAGE_MODEL" = claude ] \
-        || { [ "$LS_LANGUAGE_MODEL" = ollama ] && [ -n "$LM_URL" ]; }; }; then
-    if [ "$LS_LANGUAGE_MODEL" = claude ]; then
-        LM_WHERE="the Claude API"
-    else
-        LM_WHERE="the Ollama server at ${LM_URL}"
-    fi
-    LM_STATE=
-    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-        LM_STATE=$($SUDO docker exec "$LS_CONTAINER" python -c "$LM_HEALTH" 2>/dev/null) && break
-        sleep 2
-    done
-    case "$LM_STATE" in
-        "") echo "Warning: the LLM service did not answer, so ${LM_WHERE} is not checked yet." >&2 ;;
-        ready*)
-            LM_READY_MODEL=$(printf '%s\n' "$LM_STATE" | cut -f2)
-            LM_WARNING=$(printf '%s\n' "$LM_STATE" | cut -f3)
-            if [ "$LS_LANGUAGE_MODEL" = claude ]; then
-                echo "The Claude API takes this machine's API key; the model is ${LM_READY_MODEL}."
-            else
-                echo "The Ollama server at ${LM_URL} answers and has the model ${LM_READY_MODEL}."
-            fi
-            [ -z "$LM_WARNING" ] || echo "Warning: ${LM_WARNING}" >&2 ;;
-        *) echo "Warning: ${LM_WHERE} cannot answer yet: ${LM_STATE}" >&2 ;;
-    esac
-fi
+pull_ollama_model
+check_language_model
