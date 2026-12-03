@@ -206,9 +206,10 @@ fi
 #               results go to Anthropic; no GPU memory is needed for it here.
 #   openrouter  OpenRouter: the same, but they go to OpenRouter and to the company that runs the model.
 #   none        no language model: search by look only.
-# claude and openrouter take the API key LS_LLM_API_KEY, the model LS_LLM_MODEL (the installer lists
-# the models, with a price tier) and how much the model thinks, LS_LLM_EFFORT. A key, a model and
-# an effort belong to one provider: another provider does not keep them.
+# LS_LLM_MODEL names the model: with claude and openrouter the installer lists the models, with a
+# price tier; with ollama, not set, it is the image's, the one the search was evaluated with. claude
+# and openrouter also take the API key LS_LLM_API_KEY and how much the model thinks, LS_LLM_EFFORT.
+# A key, a model and an effort belong to one provider: another provider does not keep them.
 # When it is not set, the installer asks, offering what is installed now (Ollama on this box for
 # a new installation); with no terminal to ask on, it keeps what is installed now. The
 # compose.yaml the last run wrote holds the choice, the address, the model and the API key.
@@ -364,13 +365,13 @@ list_models() {
     esac
 }
 
-# The model, picked from the provider's list: LM_REMOTE_MODEL. $1 is the installed one, if any.
+# The model, picked from the provider's list: LM_CHOSEN_MODEL. $1 is the installed one, if any.
 pick_model() {
     LM_LIST=$(list_models 2>/dev/null) || LM_LIST=
     if [ -z "$LM_LIST" ]; then
         echo "The list of models could not be read. Type a model's full name, or Enter for ${1:-the default one}." >/dev/tty
         ask "Model [${1:-default}]: "
-        LM_REMOTE_MODEL=${ASKED:-$1}
+        LM_CHOSEN_MODEL=${ASKED:-$1}
         return 0
     fi
     LM_DEFAULT=${1:-$(printf '%s\n' "$LM_LIST" | head -n 1 | cut -f 2)}
@@ -381,17 +382,17 @@ pick_model() {
             "What is sent goes to OpenRouter and to the company that runs the model, which may keep it." \
             "Free models share 50 requests a day (1,000 once the account has bought \$10 of credit)." >/dev/tty
     fi
-    LM_REMOTE_MODEL=
-    while [ -z "$LM_REMOTE_MODEL" ]; do
+    LM_CHOSEN_MODEL=
+    while [ -z "$LM_CHOSEN_MODEL" ]; do
         printf '%s\n' "     Model                                         Price" >/dev/tty
         printf '%s\n' "$LM_SHOWN" | awk -F '\t' '{ printf "%3d) %-45s %-10s %s\n", NR, $2, $3, $4 }' >/dev/tty
         ask "Model: a number, a word to search all $(printf '%s\n' "$LM_LIST" | wc -l | tr -d ' ') models, or Enter for ${LM_DEFAULT}: "
         case "$ASKED" in
-            "") LM_REMOTE_MODEL=$LM_DEFAULT ;;
+            "") LM_CHOSEN_MODEL=$LM_DEFAULT ;;
             *[!0-9]*)
                 # A full name, else the models whose names hold the word.
-                LM_REMOTE_MODEL=$(printf '%s\n' "$LM_LIST" | WORD="$ASKED" awk -F '\t' '$2 == ENVIRON["WORD"] { print $2 }')
-                [ -z "$LM_REMOTE_MODEL" ] || break
+                LM_CHOSEN_MODEL=$(printf '%s\n' "$LM_LIST" | WORD="$ASKED" awk -F '\t' '$2 == ENVIRON["WORD"] { print $2 }')
+                [ -z "$LM_CHOSEN_MODEL" ] || break
                 LM_FOUND=$(printf '%s\n' "$LM_LIST" | WORD="$ASKED" awk -F '\t' 'index(tolower($2), tolower(ENVIRON["WORD"]))')
                 if [ -n "$LM_FOUND" ]; then
                     LM_SHOWN=$LM_FOUND
@@ -399,8 +400,8 @@ pick_model() {
                     echo "No model has '${ASKED}' in its name." >/dev/tty
                 fi ;;
             *)
-                LM_REMOTE_MODEL=$(printf '%s\n' "$LM_SHOWN" | sed -n "${ASKED}p" 2>/dev/null | cut -f 2)
-                [ -n "$LM_REMOTE_MODEL" ] || echo "There is no model ${ASKED}." >/dev/tty ;;
+                LM_CHOSEN_MODEL=$(printf '%s\n' "$LM_SHOWN" | sed -n "${ASKED}p" 2>/dev/null | cut -f 2)
+                [ -n "$LM_CHOSEN_MODEL" ] || echo "There is no model ${ASKED}." >/dev/tty ;;
         esac
     done
 }
@@ -479,12 +480,19 @@ if [ "$INSTALL_LS" = yes ] && [ "$LS_LLM_PROVIDER" = ollama ]; then
     fi
 fi
 
-# The Claude API and OpenRouter: the key (LM_KEY), the model (LM_REMOTE_MODEL) and the effort
-# (LM_EFFORT), each as given, else as installed with the same provider. Empty model and effort:
-# the LLM service's defaults.
+# The model (LM_CHOSEN_MODEL) and, for the Claude API and OpenRouter, the key (LM_KEY) and the
+# effort (LM_EFFORT), each as given, else as installed with the same provider. Empty model and
+# effort: the LLM service's defaults. With Ollama the model is not asked for.
 LM_KEY=
-LM_REMOTE_MODEL=
+LM_CHOSEN_MODEL=
+LM_MODEL_INSTALLED=
 LM_EFFORT=
+if [ "$INSTALL_LS" = yes ] && [ "$LM_INSTALLED" = "$LS_LLM_PROVIDER" ]; then
+    LM_MODEL_INSTALLED=$(installed_value ACUMEN_LS_LLM_MODEL)
+fi
+if [ "$INSTALL_LS" = yes ] && [ "$LS_LLM_PROVIDER" = ollama ]; then
+    LM_CHOSEN_MODEL=${LS_LLM_MODEL-$LM_MODEL_INSTALLED}
+fi
 case "$LS_LLM_PROVIDER" in
     claude) LM_NAME="the Claude API"; LM_KEY_NAME="Anthropic API key" ;;
     openrouter) LM_NAME=OpenRouter; LM_KEY_NAME="OpenRouter API key" ;;
@@ -492,11 +500,9 @@ case "$LS_LLM_PROVIDER" in
 esac
 if [ "$INSTALL_LS" = yes ] && [ -n "$LM_NAME" ]; then
     LM_KEY_INSTALLED=
-    LM_MODEL_INSTALLED=
     LM_EFFORT_INSTALLED=
     if [ "$LM_INSTALLED" = "$LS_LLM_PROVIDER" ]; then
         LM_KEY_INSTALLED=$(installed_value ACUMEN_LS_LLM_API_KEY)
-        LM_MODEL_INSTALLED=$(installed_value ACUMEN_LS_LLM_MODEL)
         LM_EFFORT_INSTALLED=$(installed_value ACUMEN_LS_LLM_EFFORT)
     fi
     LM_KEY=$LS_LLM_API_KEY
@@ -524,11 +530,11 @@ if [ "$INSTALL_LS" = yes ] && [ -n "$LM_NAME" ]; then
             exit 1 ;;
     esac
     if [ "${LS_LLM_MODEL+set}" = set ]; then
-        LM_REMOTE_MODEL=$LS_LLM_MODEL
+        LM_CHOSEN_MODEL=$LS_LLM_MODEL
     elif ( : </dev/tty ) 2>/dev/null; then
         pick_model "$LM_MODEL_INSTALLED"
     else
-        LM_REMOTE_MODEL=$LM_MODEL_INSTALLED
+        LM_CHOSEN_MODEL=$LM_MODEL_INSTALLED
     fi
 fi
 
@@ -537,16 +543,21 @@ OLLAMA_CONTAINER="${PRODUCT_NAME}-ollama"
 image_env() {
     $SUDO docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$LS_IMAGE" | sed -n "s/^$1=//p"
 }
-# Ollama on this box: the model, pulled into Ollama's volume, of the build the search was
-# evaluated with. A pull that fails leaves the rest running: natural-language search reads no
+# Ollama on this box: the model, pulled into Ollama's volume. The image names the default one and
+# the build of it the search was evaluated with. A pull that fails leaves the rest running: natural-language search reads no
 # text until the model is there. With the containers not started, the command to pull it later.
 pull_ollama_model() {
     if [ "$INSTALL_LS" = yes ] && [ "$LS_LLM_PROVIDER" = ollama ] && [ -z "$LM_URL" ]; then
-        # The image names the model and its evaluated build.
         LM_MODEL=$(image_env ACUMEN_LS_OLLAMA_MODEL)
         LM_DIGEST=$(image_env ACUMEN_LS_OLLAMA_MODEL_DIGEST)
+        LM_SIZE=" (about 6 GB the first time)"
+        if [ -n "$LM_CHOSEN_MODEL" ] && [ "$LM_CHOSEN_MODEL" != "$LM_MODEL" ]; then
+            LM_MODEL=$LM_CHOSEN_MODEL
+            LM_DIGEST=
+            LM_SIZE=
+        fi
         if [ "$START_CONTAINERS" = no ]; then
-            echo "Then pull the language model into Ollama (about 6 GB the first time); natural-language search reads" \
+            echo "Then pull the language model into Ollama${LM_SIZE}; natural-language search reads" \
                  "no text until it is there:"
             echo "  ${SUDO:+$SUDO }docker exec ${OLLAMA_CONTAINER} ollama pull ${LM_MODEL}"
         else
@@ -554,11 +565,11 @@ pull_ollama_model() {
                 $SUDO docker exec "$OLLAMA_CONTAINER" ollama list >/dev/null 2>&1 && break
                 sleep 2
             done
-            echo "Pulling the language model ${LM_MODEL} into Ollama (about 6 GB the first time)..."
+            echo "Pulling the language model ${LM_MODEL} into Ollama${LM_SIZE}..."
             if $SUDO docker exec "$OLLAMA_CONTAINER" ollama pull "$LM_MODEL"; then
                 LM_ID=$($SUDO docker exec "$OLLAMA_CONTAINER" ollama list | awk -v model="$LM_MODEL" '$1 == model { print $2 }')
                 case "$LM_DIGEST" in
-                    "$LM_ID"*) ;;
+                    ""|"$LM_ID"*) ;;
                     *) echo "Warning: Ollama holds another build of ${LM_MODEL} (${LM_ID}) than the one the search was" \
                             "evaluated with ($(printf '%.12s' "$LM_DIGEST")): its answers may differ." ;;
                 esac
@@ -723,7 +734,7 @@ add_llm_service() {
     fi
     sed -i '/^name:/d' "$LS_YAML"
     export LS_LLM_PROVIDER LS_OLLAMA_URL="$LM_URL"
-    export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_REMOTE_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
+    export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_CHOSEN_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
     cat > "$DEPS_YAML" <<'EOF'
 services:
   timescaledb:
@@ -788,7 +799,7 @@ if [ "$START_CONTAINERS" = no ]; then
             change_setting "Language model" ACUMEN_LS_LLM_PROVIDER "$LS_LLM_PROVIDER"
             change_setting "Ollama server" ACUMEN_LS_OLLAMA_URL "$LM_URL"
             change_setting "API key" ACUMEN_LS_LLM_API_KEY "$LM_KEY"
-            change_setting "Model" ACUMEN_LS_LLM_MODEL "$LM_REMOTE_MODEL"
+            change_setting "Model" ACUMEN_LS_LLM_MODEL "$LM_CHOSEN_MODEL"
             change_setting "Effort" ACUMEN_LS_LLM_EFFORT "$LM_EFFORT"
             case "${LM_OLLAMA_HERE}:${LM_OLLAMA_WANTED}" in
                 no:yes)
@@ -804,7 +815,7 @@ if [ "$START_CONTAINERS" = no ]; then
         no:yes)
             LM_CHANGED=yes
             echo "  LLM service (${LS_CONTAINER}): added"
-            echo "  Language model: ${LS_LLM_PROVIDER}${LM_REMOTE_MODEL:+, ${LM_REMOTE_MODEL}}${LM_URL:+, at ${LM_URL}}"
+            echo "  Language model: ${LS_LLM_PROVIDER}${LM_CHOSEN_MODEL:+, ${LM_CHOSEN_MODEL}}${LM_URL:+, at ${LM_URL}}"
             [ "$LM_OLLAMA_WANTED" = no ] || echo "  Ollama on this box: added"
             add_llm_service ;;
         yes:no)
@@ -829,7 +840,9 @@ if [ "$START_CONTAINERS" = no ]; then
     mv compose.yaml.new compose.yaml
     echo "Wrote ${PRODUCT_HOME}/compose.yaml; the file before the change is compose.yaml.bak. To use it:"
     echo "  cd ${PRODUCT_HOME} && ${SUDO:+sudo }$COMPOSE up -d --remove-orphans"
-    [ "${LM_OLLAMA_HERE}:${LM_OLLAMA_WANTED}" != no:yes ] || pull_ollama_model
+    if [ "$LM_OLLAMA_HERE" = no ] || [ "$LM_CHOSEN_MODEL" != "$LM_MODEL_INSTALLED" ]; then
+        pull_ollama_model
+    fi
     exit 0
 fi
 
@@ -881,7 +894,7 @@ if [ "$INSTALL_LS" = yes ]; then
         LS_LLM_PROVIDER=none
     fi
     export LS_LLM_PROVIDER LS_OLLAMA_URL="$LM_URL"
-    export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_REMOTE_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
+    export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_CHOSEN_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
     if [ "$LS_LLM_PROVIDER" = ollama ] && [ -z "$LM_URL" ]; then
         $SUDO docker run --rm --entrypoint=cat $LS_IMAGE /opt/aicuda/acumen-ls/compose.local-model.yaml > "$LS_LOCAL_YAML"
         COMPOSE_FILES="$COMPOSE_FILES -f $LS_LOCAL_YAML"
