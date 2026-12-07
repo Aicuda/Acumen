@@ -69,7 +69,7 @@ sudo IMAGE_PREFIX=192.168.0.5:5000/aicuda IMAGE_TAG=1.2.0 sh install.sh
 
 Answer no to the installer's last question, or set `START_CONTAINERS=no`, to change only the settings of the LLM service. The installer then writes the answers to the existing `compose.yaml` in `PRODUCT_HOME`. It pulls no image, and stops and starts no container. The options of the first installation, such as `OEM` and `IMAGE_TAG`, are not needed.
 
-- Only the lines of the LLM service change, and where acumen-ms finds it. Other lines stay as they are, edits made by hand too.
+- Only the lines of the LLM service change, and where acumen-ms and acumen-as find it. Other lines stay as they are, edits made by hand too.
 - The file before the change is kept as `compose.yaml.bak`, with the old API key in it.
 - The installer prints what changed, and the command that puts the new settings to use:
 
@@ -85,7 +85,7 @@ Answer no to the installer's last question, or set `START_CONTAINERS=no`, to cha
 
 ## Installing the LLM service
 
-The LLM service, acumen-ls, lets the Review page search in plain language, such as "a white van at the gate yesterday evening", and orders search results by how well the objects match a description. It is optional.
+The LLM service, acumen-ls, lets the Review page search in plain language, such as "a white van at the gate yesterday evening", and orders search results by how well the objects match a description. Semantic Perception, the analytics that find what the user describes, such as "a person lying on the ground", also run on it and need a language model. It is optional.
 
 The installer asks whether to install it. It asks even when run as `curl ... | sudo sh`, by reading the answer from the terminal. To answer in advance, for example in a script, set `INSTALL_LS` to `yes` or `no`:
 
@@ -95,7 +95,7 @@ curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/insta
 
 When the installer runs again to upgrade, it finds out whether the LLM service is installed, and Enter keeps it as it is: installed and upgraded, or not installed. With no terminal to ask on (cron, CI, an `ssh` command without `-t`) and no `INSTALL_LS`, it also keeps it as it is, so a new installation has no LLM service.
 
-Without it, acumen-ms offers no natural-language search and leaves the LLM service out of the service health.
+Without it, acumen-ms offers no natural-language search and leaves the LLM service out of the service health, and Semantic Perception tasks can be set up but not turned on.
 
 The LLM service runs on the same machine as acumen-ms, acumen-as and the database, and listens on 127.0.0.1 only. It needs:
 

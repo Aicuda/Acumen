@@ -638,7 +638,7 @@ elif [ "$START_CONTAINERS" = ask ]; then
 fi
 
 # No: the LLM service added to the compose.yaml that is there, changed in it or removed from it. Only
-# its own lines change, and where acumen-ms finds it.
+# its own lines change, and where acumen-ms and acumen-as find it.
 
 # Sets $2 of the service $1 to $3 in compose.yaml.new. With "add", a service without the line gets it;
 # else it must be there: the LLM service's compose.yaml has all its settings, empty or not.
@@ -675,13 +675,16 @@ change_setting() {
     fi
 }
 
-# Where acumen-ms finds the LLM service ($1); empty turns natural-language search off there.
-set_ms_address() {
-    [ -n "$MS_HERE" ] || return 0
-    if ! set_environment management ACUMEN_LS_URL "$1" add; then
-        echo "acumen-ms has no environment in ${PRODUCT_HOME}/compose.yaml, which stays as it is." >&2
-        exit 1
-    fi
+# Where acumen-ms and acumen-as find the LLM service ($1). Empty turns off what needs it: natural-language
+# search in acumen-ms, and Semantic Perception in both.
+set_ls_address() {
+    for LM_USER in management analytics; do
+        [ -n "$(service_value "$LM_USER" image)" ] || continue
+        if ! set_environment "$LM_USER" ACUMEN_LS_URL "$1" add; then
+            echo "The service ${LM_USER} has no environment in ${PRODUCT_HOME}/compose.yaml, which stays as it is." >&2
+            exit 1
+        fi
+    done
 }
 
 # The lines of a section (services or volumes) of the compose file on standard input.
@@ -752,7 +755,7 @@ EOF
     else
         add_services "$LS_YAML" "$DEPS_YAML"
     fi
-    set_ms_address http://127.0.0.1:8770/mcp
+    set_ls_address http://127.0.0.1:8770/mcp
 }
 
 if [ "$START_CONTAINERS" = no ]; then
@@ -767,7 +770,6 @@ if [ "$START_CONTAINERS" = no ]; then
     cd "$PRODUCT_HOME"
     # The images and the containers as compose.yaml has them. An LLM service that is not in it yet
     # comes with acumen-as's version, from where acumen-as came.
-    MS_HERE=$(service_value management image)
     if [ "$LS_INSTALLED" = yes ]; then
         LS_IMAGE=$(service_value assistant image)
         LS_CONTAINER=$(service_value assistant container_name)
@@ -826,7 +828,7 @@ if [ "$START_CONTAINERS" = no ]; then
                 echo "  Ollama on this box: removed (its volume stays, with the model)"
                 remove_service ollama
             fi
-            set_ms_address "" ;;
+            set_ls_address "" ;;
     esac
     if [ "$LM_CHANGED" = no ]; then
         echo "  none: ${PRODUCT_HOME}/compose.yaml stays as it is."
@@ -908,10 +910,13 @@ fi
 #   product    service     needs
 #   acumen-ms  management  timescaledb, healthy, before it starts: declared in its own file,
 #                          which holds timescaledb. The LLM service, at ACUMEN_LS_URL: empty
-#                          when it is not installed, which turns natural-language search off.
+#                          when it is not installed, which turns natural-language search and
+#                          Semantic Perception off.
 #   acumen-as  analytics   timescaledb, healthy, before it starts, and it restarts with it: it
 #                          migrates the results schema on start. acumen-ms's license service
-#                          and acumen-ss's streams: it retries until they answer.
+#                          and acumen-ss's streams: it retries until they answer. The LLM
+#                          service for Semantic Perception, at ACUMEN_LS_URL as acumen-ms: it
+#                          retries until it answers.
 #   acumen-ss  streaming   timescaledb, for the cameras: it retries until it answers.
 #   acumen-ls  assistant   timescaledb, healthy, before it starts: it searches the results.
 #                          The pictures acumen-as writes (MEDIA_ROOT, above) and the table
@@ -931,6 +936,8 @@ services:
     environment:
       ACUMEN_LS_URL: "${LS_URL}"
   analytics:
+    environment:
+      ACUMEN_LS_URL: "${LS_URL}"
     depends_on:
       timescaledb:
         condition: service_healthy
