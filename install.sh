@@ -92,7 +92,7 @@ if command -v sudo >/dev/null 2>&1; then
 
     case "$(sudo --version 2>/dev/null | head -n 1 || true)" in
         sudo-rs*)
-            SUDO="sudo --preserve-env=PRODUCT_HOME,PRODUCT_NAME,MS_IMAGE,AS_IMAGE,SS_IMAGE,MS_HOST,AS_HOST,SS_HOST,TIMESCALEDB_IMAGE,LS_IMAGE,MEDIA_ROOT,OLLAMA_IMAGE,LS_VISION,LS_OLLAMA_URL,LS_LLM_PROVIDER,LS_LLM_API_KEY,LS_LLM_MODEL,LS_LLM_EFFORT"
+            SUDO="sudo --preserve-env=PRODUCT_HOME,PRODUCT_NAME,MS_IMAGE,AS_IMAGE,SS_IMAGE,MS_HOST,AS_HOST,SS_HOST,TIMESCALEDB_IMAGE,LS_IMAGE,MEDIA_ROOT,OLLAMA_IMAGE,LS_VISION,LS_OLLAMA_URL,LS_LLAMACPP_URL,LS_LLM_PROVIDER,LS_LLM_API_KEY,LS_LLM_MODEL,LS_LLM_EFFORT"
             ;;
         "Sudo version"*)
             SUDO="sudo -E"
@@ -202,13 +202,20 @@ fi
 #               itself and the installer only checks that it is there. The search text and the
 #               pictures stay on the site, but cross the network in clear to a server elsewhere over
 #               http://. On this box the model takes up to about 8 GB of GPU memory while in use.
+#   llamacpp    a llama.cpp server (llama-server) the site runs, on this box or another machine.
+#               LS_LLAMACPP_URL is its address, http://<host>:<port> (an address alone means
+#               http://<address>:8080, the port of llama.cpp's images). The installer only checks that
+#               it answers. The search text and the pictures stay on the site; this box needs no GPU
+#               memory for it unless it runs here. The model it serves must read pictures.
 #   claude      the Claude API. The search text, the user's camera names and the pictures of checked
 #               results go to Anthropic; no GPU memory is needed for it here.
 #   openrouter  OpenRouter: the same, but they go to OpenRouter and to the company that runs the model.
 #   none        no language model: search by look only.
 # LS_LLM_MODEL names the model: with claude and openrouter the installer lists the models, with a
 # price tier; with ollama, not set, it is the image's, the one the search was evaluated with. claude
-# and openrouter also take the API key LS_LLM_API_KEY and how much the model thinks, LS_LLM_EFFORT.
+# and openrouter also take the API key LS_LLM_API_KEY and how much the model thinks, LS_LLM_EFFORT;
+# llamacpp takes both too, the key only when the server was started with --api-key, and its model
+# is the server's unless LS_LLM_MODEL names one.
 # A key, a model and an effort belong to one provider: another provider does not keep them.
 # When it is not set, the installer asks, offering what is installed now (Ollama on this box for
 # a new installation); with no terminal to ask on, it keeps what is installed now. The
@@ -240,6 +247,7 @@ ask() {
 language_model_choice() {
     case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
         ollama) echo ollama ;;
+        llamacpp) echo llamacpp ;;
         claude) echo claude ;;
         openrouter) echo openrouter ;;
         none) echo none ;;
@@ -419,12 +427,27 @@ ollama_address() {
     esac
 }
 
+# A llama.cpp server's address, http(s)://<host>:<port>; fails for anything else, empty and local
+# included: the installer does not run one (on this box it is http://127.0.0.1:<port>, as the LLM
+# service is on the host network). An address without a port is on the port of llama.cpp's images.
+llamacpp_address() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        ""|local|"this box") return 1 ;;
+        http://?*|https://?*) printf '%s' "${1%/}" ;;
+        *://*|*/*|*" "*|*:) return 1 ;;
+        *]) printf 'http://%s:8080' "$1" ;;
+        *:*) printf 'http://%s' "$1" ;;
+        *) printf 'http://%s:8080' "$1" ;;
+    esac
+}
+
 LM_INSTALLED=
 LM_URL_INSTALLED=
 if [ "$LS_INSTALLED" = yes ]; then
     LM_INSTALLED=$(language_model_choice "$(installed_value ACUMEN_LS_LLM_PROVIDER)")
     LM_INSTALLED=${LM_INSTALLED:-none}
     [ "$LM_INSTALLED" != ollama ] || LM_URL_INSTALLED=$(installed_value ACUMEN_LS_OLLAMA_URL)
+    [ "$LM_INSTALLED" != llamacpp ] || LM_URL_INSTALLED=$(installed_value ACUMEN_LS_LLAMACPP_URL)
 fi
 
 if [ "$INSTALL_LS" = yes ]; then
@@ -432,7 +455,7 @@ if [ "$INSTALL_LS" = yes ]; then
     if [ -n "$LS_LLM_PROVIDER" ]; then
         LM_CHOICE=$(language_model_choice "$LS_LLM_PROVIDER")
         if [ -z "$LM_CHOICE" ]; then
-            echo "LS_LLM_PROVIDER must be ollama, claude, openrouter or none, not '${LS_LLM_PROVIDER}'." >&2
+            echo "LS_LLM_PROVIDER must be ollama, llamacpp, claude, openrouter or none, not '${LS_LLM_PROVIDER}'." >&2
             exit 1
         fi
         LS_LLM_PROVIDER=$LM_CHOICE
@@ -442,6 +465,8 @@ if [ "$INSTALL_LS" = yes ]; then
             "  ollama      an Ollama server, on this box or another machine on your network. The search" \
             "              text and the pictures stay on your network. On this box it takes up to 8 GB of" \
             "              GPU memory while in use, and about 9 GB to download (Ollama, the model)." \
+            "  llamacpp    a llama.cpp server you run, on this box or another machine on your network." \
+            "              The search text and the pictures stay on your network." \
             "  claude      the Claude API, with an Anthropic API key. The search text, the camera names" \
             "              and the pictures of checked results go to Anthropic." \
             "  openrouter  OpenRouter, with its API key: models of many companies, some free. The same" \
@@ -449,9 +474,9 @@ if [ "$INSTALL_LS" = yes ]; then
             "  none        none: the Review page searches by how objects look only." >/dev/tty
         LS_LLM_PROVIDER=
         while [ -z "$LS_LLM_PROVIDER" ]; do
-            ask "Language model: ollama, claude, openrouter or none? [${LM_OFFERED}] "
+            ask "Language model: ollama, llamacpp, claude, openrouter or none? [${LM_OFFERED}] "
             LS_LLM_PROVIDER=$(language_model_choice "${ASKED:-$LM_OFFERED}")
-            [ -n "$LS_LLM_PROVIDER" ] || echo "Please answer ollama, claude, openrouter or none." >/dev/tty
+            [ -n "$LS_LLM_PROVIDER" ] || echo "Please answer ollama, llamacpp, claude, openrouter or none." >/dev/tty
         done
     else
         LS_LLM_PROVIDER=$LM_OFFERED
@@ -480,6 +505,34 @@ if [ "$INSTALL_LS" = yes ] && [ "$LS_LLM_PROVIDER" = ollama ]; then
     fi
 fi
 
+# llama.cpp: the server's address (LM_URL), as given, else as installed; there is no default.
+if [ "$INSTALL_LS" = yes ] && [ "$LS_LLM_PROVIDER" = llamacpp ]; then
+    [ "$LM_INSTALLED" = llamacpp ] || LM_URL_INSTALLED=
+    if [ -n "$LS_LLAMACPP_URL" ]; then
+        if ! LM_URL=$(llamacpp_address "$LS_LLAMACPP_URL"); then
+            echo "LS_LLAMACPP_URL must be a llama.cpp server's address such as http://192.168.1.20:8080," \
+                 "not '${LS_LLAMACPP_URL}'." >&2
+            exit 1
+        fi
+    elif ( : </dev/tty ) 2>/dev/null; then
+        while :; do
+            ask "llama.cpp server's address, http://<host>:<port>${LM_URL_INSTALLED:+ [${LM_URL_INSTALLED}]}: "
+            LM_URL=$(llamacpp_address "${ASKED:-$LM_URL_INSTALLED}") && break
+            echo "Please answer an address such as http://192.168.1.20:8080, or http://127.0.0.1:8080 for this box." >/dev/tty
+        done
+    elif ! LM_URL=$(llamacpp_address "$LM_URL_INSTALLED"); then
+        echo "LS_LLM_PROVIDER=llamacpp needs LS_LLAMACPP_URL, the llama.cpp server's address." >&2
+        exit 1
+    fi
+fi
+# The address goes to the setting of its server kind only.
+LM_OLLAMA_URL=
+LM_LLAMACPP_URL=
+case "$LS_LLM_PROVIDER" in
+    ollama) LM_OLLAMA_URL=$LM_URL ;;
+    llamacpp) LM_LLAMACPP_URL=$LM_URL ;;
+esac
+
 # The model (LM_CHOSEN_MODEL) and, for the Claude API and OpenRouter, the key (LM_KEY) and the
 # effort (LM_EFFORT), each as given, else as installed with the same provider. Empty model and
 # effort: the LLM service's defaults. With Ollama the model is not asked for.
@@ -492,6 +545,36 @@ if [ "$INSTALL_LS" = yes ] && [ "$LM_INSTALLED" = "$LS_LLM_PROVIDER" ]; then
 fi
 if [ "$INSTALL_LS" = yes ] && [ "$LS_LLM_PROVIDER" = ollama ]; then
     LM_CHOSEN_MODEL=${LS_LLM_MODEL-$LM_MODEL_INSTALLED}
+fi
+# llama.cpp: the server's model unless one is named, a key only if the server was started with
+# --api-key, and how much the model thinks (empty: the LLM service's default, none).
+if [ "$INSTALL_LS" = yes ] && [ "$LS_LLM_PROVIDER" = llamacpp ]; then
+    LM_CHOSEN_MODEL=${LS_LLM_MODEL-$LM_MODEL_INSTALLED}
+    LM_KEY_INSTALLED=
+    LM_EFFORT_INSTALLED=
+    if [ "$LM_INSTALLED" = llamacpp ]; then
+        LM_KEY_INSTALLED=$(installed_value ACUMEN_LS_LLM_API_KEY)
+        LM_EFFORT_INSTALLED=$(installed_value ACUMEN_LS_LLM_EFFORT)
+    fi
+    if [ "${LS_LLM_API_KEY+set}" = set ]; then
+        LM_KEY=$LS_LLM_API_KEY
+    elif ( : </dev/tty ) 2>/dev/null; then
+        if [ -n "$LM_KEY_INSTALLED" ]; then
+            ask "The llama.cpp server's API key [Enter keeps the installed one]: " hidden
+        else
+            ask "The llama.cpp server's API key, if it was started with --api-key [Enter for none]: " hidden
+        fi
+        LM_KEY=${ASKED:-$LM_KEY_INSTALLED}
+    else
+        LM_KEY=$LM_KEY_INSTALLED
+    fi
+    LM_EFFORT=${LS_LLM_EFFORT-$LM_EFFORT_INSTALLED}
+    case "$LM_EFFORT" in
+        ""|none|low|medium|high|xhigh|max) ;;
+        *)
+            echo "LS_LLM_EFFORT must be none, low, medium, high, xhigh or max, not '${LM_EFFORT}'." >&2
+            exit 1 ;;
+    esac
 fi
 case "$LS_LLM_PROVIDER" in
     claude) LM_NAME="the Claude API"; LM_KEY_NAME="Anthropic API key" ;;
@@ -595,6 +678,8 @@ check_language_model() {
             && { [ -n "$LM_NAME" ] || [ -n "$LM_URL" ]; }; then
         if [ -n "$LM_NAME" ]; then
             LM_WHERE=$LM_NAME
+        elif [ "$LS_LLM_PROVIDER" = llamacpp ]; then
+            LM_WHERE="the llama.cpp server at ${LM_URL}"
         else
             LM_WHERE="the Ollama server at ${LM_URL}"
         fi
@@ -610,6 +695,8 @@ check_language_model() {
                 LM_WARNING=$(printf '%s\n' "$LM_STATE" | cut -f3)
                 if [ -n "$LM_NAME" ]; then
                     echo "The API key works with ${LM_NAME}; the model is ${LM_READY_MODEL}."
+                elif [ "$LS_LLM_PROVIDER" = llamacpp ]; then
+                    echo "The llama.cpp server at ${LM_URL} answers with the model ${LM_READY_MODEL}."
                 else
                     echo "The Ollama server at ${LM_URL} answers and has the model ${LM_READY_MODEL}."
                 fi
@@ -736,7 +823,11 @@ add_llm_service() {
         exit 1
     fi
     sed -i '/^name:/d' "$LS_YAML"
-    export LS_LLM_PROVIDER LS_OLLAMA_URL="$LM_URL"
+    if [ "$LS_LLM_PROVIDER" = llamacpp ] && ! grep -q 'ACUMEN_LS_LLAMACPP_URL' "$LS_YAML"; then
+        echo "The image ${LS_IMAGE} is too old for LS_LLM_PROVIDER=llamacpp: ${PRODUCT_HOME}/compose.yaml stays as it is." >&2
+        exit 1
+    fi
+    export LS_LLM_PROVIDER LS_OLLAMA_URL="$LM_OLLAMA_URL" LS_LLAMACPP_URL="$LM_LLAMACPP_URL"
     export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_CHOSEN_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
     cat > "$DEPS_YAML" <<'EOF'
 services:
@@ -799,7 +890,10 @@ if [ "$START_CONTAINERS" = no ]; then
     case "${LS_INSTALLED}:${INSTALL_LS}" in
         yes:yes)
             change_setting "Language model" ACUMEN_LS_LLM_PROVIDER "$LS_LLM_PROVIDER"
-            change_setting "Ollama server" ACUMEN_LS_OLLAMA_URL "$LM_URL"
+            change_setting "Ollama server" ACUMEN_LS_OLLAMA_URL "$LM_OLLAMA_URL"
+            if [ "$LS_LLM_PROVIDER" = llamacpp ] || [ -n "$(installed_value ACUMEN_LS_LLAMACPP_URL)" ]; then
+                change_setting "llama.cpp server" ACUMEN_LS_LLAMACPP_URL "$LM_LLAMACPP_URL"
+            fi
             change_setting "API key" ACUMEN_LS_LLM_API_KEY "$LM_KEY"
             change_setting "Model" ACUMEN_LS_LLM_MODEL "$LM_CHOSEN_MODEL"
             change_setting "Effort" ACUMEN_LS_LLM_EFFORT "$LM_EFFORT"
@@ -895,7 +989,13 @@ if [ "$INSTALL_LS" = yes ]; then
         echo "Install a newer acumen-ls image for LS_LLM_PROVIDER=${LS_LLM_PROVIDER}." >&2
         LS_LLM_PROVIDER=none
     fi
-    export LS_LLM_PROVIDER LS_OLLAMA_URL="$LM_URL"
+    if [ "$LS_LLM_PROVIDER" = llamacpp ] && ! grep -q 'ACUMEN_LS_LLAMACPP_URL' "$LS_YAML"; then
+        echo "Warning: this acumen-ls image is too old for LS_LLM_PROVIDER=llamacpp: it runs without a language model." >&2
+        echo "Install a newer acumen-ls image for LS_LLM_PROVIDER=llamacpp." >&2
+        LS_LLM_PROVIDER=none
+        LM_LLAMACPP_URL=
+    fi
+    export LS_LLM_PROVIDER LS_OLLAMA_URL="$LM_OLLAMA_URL" LS_LLAMACPP_URL="$LM_LLAMACPP_URL"
     export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_CHOSEN_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
     if [ "$LS_LLM_PROVIDER" = ollama ] && [ -z "$LM_URL" ]; then
         $SUDO docker run --rm --entrypoint=cat $LS_IMAGE /opt/aicuda/acumen-ls/compose.local-model.yaml > "$LS_LOCAL_YAML"

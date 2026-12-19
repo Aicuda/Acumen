@@ -53,11 +53,12 @@ sudo IMAGE_PREFIX=192.168.0.5:5000/aicuda IMAGE_TAG=1.2.0 sh install.sh
 | `MS_IMAGE_TAG`, `AS_IMAGE_TAG`, `SS_IMAGE_TAG`, `LS_IMAGE_TAG` | from `IMAGE_TAG` | Version of one image, to run it at a different version from the others. Overrides `IMAGE_TAG`. |
 | `MS_IMAGE`, `AS_IMAGE`, `SS_IMAGE`, `LS_IMAGE` | `<IMAGE_PREFIX>/<PRODUCT_NAME>-ms[-<OEM>]:<MS_IMAGE_TAG>`, and so on | Full reference of one image. Overrides the prefix and the tag. |
 | `INSTALL_LS` | the installer asks | `yes` or `no`: install the LLM service, acumen-ls, or not, without asking. See [Installing the LLM service](#installing-the-llm-service). |
-| `LS_LLM_PROVIDER` | the installer asks | `ollama`, `claude`, `openrouter` or `none`: where the LLM service's language model runs, without asking. See [The language model](#the-language-model). |
+| `LS_LLM_PROVIDER` | the installer asks | `ollama`, `llamacpp`, `claude`, `openrouter` or `none`: where the LLM service's language model runs, without asking. See [The language model](#the-language-model). |
 | `LS_OLLAMA_URL` | as installed, else `local` | With `LS_LLM_PROVIDER=ollama`, the Ollama server: `local` for this machine, or another machine's address, `http://<host>:<port>` (an address alone means port 11434, Ollama's). |
-| `LS_LLM_API_KEY` | the installer asks, or as installed | With `LS_LLM_PROVIDER=claude` or `openrouter`, the Anthropic or OpenRouter API key. |
-| `LS_LLM_MODEL` | the installer asks with `claude` and `openrouter`; else as installed, else the LLM service's default | The model, such as `claude-sonnet-5-5`, `nvidia/nemotron-3.5-super-vl` or, with `LS_LLM_PROVIDER=ollama`, `qwen3-vl:32b-instruct`. |
-| `LS_LLM_EFFORT` | as installed, else the LLM service's default | With `LS_LLM_PROVIDER=claude` or `openrouter`, how much the model thinks before it answers: `low`, `medium`, `high`, `xhigh`, `max` or, with `openrouter`, `none`. |
+| `LS_LLAMACPP_URL` | the installer asks, or as installed | With `LS_LLM_PROVIDER=llamacpp`, the llama.cpp server's address, `http://<host>:<port>` (an address alone means port 8080, that of llama.cpp's images; `http://127.0.0.1:<port>` for this machine). |
+| `LS_LLM_API_KEY` | the installer asks, or as installed | With `LS_LLM_PROVIDER=claude` or `openrouter`, the Anthropic or OpenRouter API key; with `llamacpp`, the server's key if it was started with `--api-key`, else empty. |
+| `LS_LLM_MODEL` | the installer asks with `claude` and `openrouter`; else as installed, else the LLM service's default | The model, such as `claude-sonnet-5-5`, `nvidia/nemotron-3.5-super-vl` or, with `LS_LLM_PROVIDER=ollama`, `qwen3-vl:32b-instruct`. With `llamacpp`, empty: the server's own model. |
+| `LS_LLM_EFFORT` | as installed, else the LLM service's default | With `LS_LLM_PROVIDER=claude`, `openrouter` or `llamacpp`, how much the model thinks before it answers: `low`, `medium`, `high`, `xhigh`, `max` or, with `openrouter` and `llamacpp`, `none` (their default). With `llamacpp`, a level other than `none` must be one the model offers. |
 | `START_CONTAINERS` | the installer asks; with no terminal, `yes` | `yes`: pull the images, write `compose.yaml` and start the containers. `no`: only write the answers to the existing `compose.yaml`. See [Changing the settings without an upgrade](#changing-the-settings-without-an-upgrade). |
 | `OEM` | empty | OEM build to install. See [OEM installation](#oem-installation). |
 | `PRODUCT_HOME` | `/opt/aicuda/acumen` | Host directory for configuration, data, logs and the generated `compose.yaml`. |
@@ -113,6 +114,13 @@ The language model reads plain-language searches (the times, cameras and object 
   - another machine's address, such as `http://192.168.1.20:11434`: an Ollama server you run, for example on a machine with a larger GPU, shared by several Acumen machines. Nothing more is installed here. Pull the model on that server yourself (`ollama pull qwen3-vl:8b-instruct`, the model the search was evaluated with). After starting the containers, the installer says whether the server answers and has the model. The search text and the pictures of checked results cross your network to the server, in clear over `http://`: Ollama has no login or encryption of its own, so keep the server on a network you trust, or behind an `https://` proxy.
 
   `LS_LLM_MODEL` names another model for Ollama: it must read pictures and answer without thinking first, and the search was not evaluated with it. The installer pulls it when Ollama is on this machine.
+- `llamacpp`: a [llama.cpp](https://github.com/ggml-org/llama.cpp) server (`llama-server`) that you run and start with the model, on this machine or another one, for example with a larger model on a GPU of its own. The installer asks for its address, or `LS_LLAMACPP_URL` gives it: `http://<host>:<port>`, and `http://127.0.0.1:<port>` for a server on this machine. Nothing is installed for it. The model must read pictures (start the server with the model's vision projector, `--mmproj`, or with `-hf`, which fetches it). llama-server keeps its model loaded: on this machine, start it with `--fit-target <MiB>` so that it leaves the analytics enough GPU memory. For a server started with `--api-key`, give the key (`LS_LLM_API_KEY`); the installer asks for it without showing it, and Enter means none. After starting the containers, the installer says whether the server answers and which model it serves. The search text and the pictures of checked results cross your network to the server, in clear over `http://`.
+
+  ```bash
+  curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/install.sh | sudo INSTALL_LS=yes LS_LLM_PROVIDER=llamacpp LS_LLAMACPP_URL=http://192.168.1.20:8080 sh
+  ```
+
+  Qwen4-35B-A3B read 95 % of the evaluation's searches right through a llama.cpp server, in about 1 s a search.
 - `claude`: the Claude API, Anthropic's language model service. The search text, the names of the user's cameras and the pictures of checked results go to Anthropic, so use it only where they may leave the site; this machine needs no GPU memory for the language model, but needs the internet, and each search costs API usage on the key's account. Give an Anthropic API key:
 
   ```bash
@@ -129,7 +137,7 @@ The language model reads plain-language searches (the times, cameras and object 
   The installer asks for the key as for the Claude API, and keeps it in the same place. Run without `LS_LLM_MODEL`, it lists the models that can be used (they read pictures and keep to an answer format) with a price tier (`FREE`, `low`, `medium`, `high` or `very high`), and asks for one: a number from the list, or a word to search all of them. Free models share 50 requests a day, 1,000 once the account has bought $10 of credit, and the companies that run them may train on what they are sent. The models marked `evaluated` are those the search was evaluated with, not always through OpenRouter.
 - `none`: no language model, for a machine whose GPU is too small for one and whose pictures may not leave the site. The Review page still searches by how objects look: a natural-language search matches the whole text against how the objects look, without reading times, cameras or object types from it, and the Review page cannot check the results.
 
-The installer remembers the choice, the Ollama server, the key, the model and how much it thinks: when it runs again, Enter keeps them, and so does a run with no terminal to ask on. Set the variables to change them.
+The installer remembers the choice, the Ollama or llama.cpp server, the key, the model and how much it thinks: when it runs again, Enter keeps them, and so does a run with no terminal to ask on. Set the variables to change them.
 
 ### Switching the language model
 
@@ -144,6 +152,9 @@ sudo START_CONTAINERS=no LS_LLM_PROVIDER=openrouter LS_LLM_API_KEY=<key> LS_LLM_
 
 # To Ollama on this machine
 sudo START_CONTAINERS=no LS_LLM_PROVIDER=ollama LS_OLLAMA_URL=local sh install.sh
+
+# To a llama.cpp server on another machine
+sudo START_CONTAINERS=no LS_LLM_PROVIDER=llamacpp LS_LLAMACPP_URL=http://192.168.1.20:8080 sh install.sh
 ```
 
 On a terminal, the installer still asks for what is not given, such as whether to keep the LLM service. With no terminal, what is not given stays as it is.
