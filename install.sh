@@ -82,10 +82,84 @@ fi
 MODELS_DIR="${PRODUCT_HOME}/models"
 LOG_DIR="${PRODUCT_HOME}/logs"
 SSL_DIR="${PRODUCT_HOME}/etc/ssl"
-VIDEOS_METADATA_DIR="${PRODUCT_HOME}/metadata/videos"
-TIMESCALEDB_METADATA_DIR="${PRODUCT_HOME}/metadata/pgdata"
-RECORDINGS_METADATA_DIR="${PRODUCT_HOME}/metadata/recordings"
-SNAPSHOTS_METADATA_DIR="${PRODUCT_HOME}/metadata/snapshots"
+METADATA_DIR="${PRODUCT_HOME}/metadata"
+VIDEOS_METADATA_DIR="${METADATA_DIR}/videos"
+TIMESCALEDB_METADATA_DIR="${METADATA_DIR}/pgdata"
+RECORDINGS_METADATA_DIR="${METADATA_DIR}/recordings"
+SNAPSHOTS_METADATA_DIR="${METADATA_DIR}/snapshots"
+
+# One answer read from the terminal; with "hidden", without showing it.
+ask() {
+    printf '%s' "$1" >/dev/tty
+    [ "$2" = hidden ] && stty -echo </dev/tty 2>/dev/null
+    ASKED=
+    read -r ASKED </dev/tty || true
+    if [ "$2" = hidden ]; then
+        stty echo </dev/tty 2>/dev/null
+        printf '\n' >/dev/tty
+    fi
+}
+
+# "yes" or "no" for a yes or no answer (y, n, true, false, 1 and 0 too); empty for anything else.
+yes_or_no() {
+    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+        yes|y|true|1) echo yes ;;
+        no|n|false|0) echo no ;;
+    esac
+}
+
+# Whether a database is installed now: PG_VERSION in the TimescaleDB data directory. Without it
+# this is a first installation: the installer asks whether to create the metadata image and, if
+# so, where it is and how large it is, prepares it, and TimescaleDB creates the database when
+# its container starts.
+METADATA_IMG="${PRODUCT_HOME}/metadata.img"
+METADATA_IMG_SIZE=500G
+if [ ! -f "$TIMESCALEDB_METADATA_DIR/PG_VERSION" ]; then
+    if ( : </dev/tty ) 2>/dev/null; then
+        METADATA_IMG_CREATE=
+        while [ -z "$METADATA_IMG_CREATE" ]; do
+            METADATA_IMG_CREATE_DEFAULT="Y"
+            ask "Create a metadata image [$METADATA_IMG_CREATE_DEFAULT/n]: "
+            METADATA_IMG_CREATE=$(yes_or_no "${ASKED:-$METADATA_IMG_CREATE_DEFAULT}")
+            [ -n "$METADATA_IMG_CREATE" ] || echo "Please answer yes or no." >/dev/tty
+        done
+        if [ "$METADATA_IMG_CREATE" = yes ]; then
+            # The path is asked until it names a file that can be created: no entry of that name is
+            # there, and its folder is there or can be made.
+            METADATA_IMG_DEFAULT=$METADATA_IMG
+            while :; do
+                ask "Path of the metadata image [${METADATA_IMG_DEFAULT}]: "
+                METADATA_IMG=${ASKED:-$METADATA_IMG_DEFAULT}
+                if [ -e "$METADATA_IMG" ]; then
+                    echo "The metadata image ${METADATA_IMG} already exists: answer with another path." >/dev/tty
+                elif ! sudo mkdir -p "$(dirname "$METADATA_IMG")"; then
+                    echo "The folder of ${METADATA_IMG}, $(dirname "$METADATA_IMG"), cannot be created: answer with another path." >/dev/tty
+                else
+                    break
+                fi
+            done
+            ask "Size of the metadata image [${METADATA_IMG_SIZE}]: "
+            METADATA_IMG_SIZE=${ASKED:-$METADATA_IMG_SIZE}
+        fi
+    else
+        METADATA_IMG_CREATE=yes
+        echo "There is no terminal to ask on: the metadata image is ${METADATA_IMG}, ${METADATA_IMG_SIZE} in size."
+        if [ -e "$METADATA_IMG" ]; then
+            echo "The metadata image ${METADATA_IMG} already exists: remove it and run the installer again." >&2
+            exit 1
+        fi
+        if ! sudo mkdir -p "$(dirname "$METADATA_IMG")"; then
+            echo "The folder of ${METADATA_IMG}, $(dirname "$METADATA_IMG"), cannot be created: create it and run the installer again." >&2
+            exit 1
+        fi
+    fi
+    if [ "$METADATA_IMG_CREATE" = yes ]; then
+        fallocate -l "$METADATA_IMG_SIZE" "$METADATA_IMG"
+        mkfs.ext4 "$METADATA_IMG"
+        sudo mkdir -p "${METADATA_DIR}"
+        sudo mount -o loop "$METADATA_IMG" "${METADATA_DIR}"
+    fi
+fi
 
 if command -v sudo >/dev/null 2>&1; then
     SUDO="sudo -E"
@@ -114,13 +188,6 @@ fi
 # the installer asks, offering to keep what is installed now. It asks on the terminal, not on
 # the standard input: with `curl ... | sh` the standard input is this script itself. With no
 # terminal to ask on (cron, CI, `ssh host 'curl ... | sh'`) it keeps what is installed now.
-yes_or_no() {
-    case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
-        yes|y|true|1) echo yes ;;
-        no|n|false|0) echo no ;;
-    esac
-}
-
 # START_CONTAINERS=yes pulls the images, writes compose.yaml and starts the containers; no only writes
 # the answers about the LLM service to the compose.yaml that is there. When it is not set, the
 # installer asks, after its other questions; with no terminal to ask on, it is yes.
@@ -229,18 +296,6 @@ installed_value() {
         -e '/^"/{ s/^"\([^"]*\)".*/\1/; b dollars' -e '}' \
         -e 's/^#.*//; s/ #.*//; s/ *$//' \
         -e ': dollars' -e 's/\$\$/$/g'
-}
-
-# One answer read from the terminal; with "hidden", without showing it.
-ask() {
-    printf '%s' "$1" >/dev/tty
-    [ "$2" = hidden ] && stty -echo </dev/tty 2>/dev/null
-    ASKED=
-    read -r ASKED </dev/tty || true
-    if [ "$2" = hidden ]; then
-        stty echo </dev/tty 2>/dev/null
-        printf '\n' >/dev/tty
-    fi
 }
 
 # A language model choice under its name; empty for none of them.
