@@ -3,8 +3,11 @@
 # Installs or upgrades Acumen, or changes the settings of its LLM service:
 #   1. It asks about the LLM service.
 #   2. It asks whether to pull the images and start the containers.
-#   3. Yes: it pulls the images, writes compose.yaml with the answers and starts the containers.
-#      No: it only writes the answers to the compose.yaml that is there; nothing is pulled or started.
+#   3. Yes: it pulls the images, writes compose.yaml and starts the containers.
+#      No: it only changes the settings; nothing is pulled or started.
+# compose.yaml has the defaults of the containers' settings and is written anew each time. What a site
+# sets itself is in etc/, which overrides it: etc/ls/settings.json (the answers about the language
+# model) and etc/ms/settings.json (acumen-ms writes it, such as the web page's port).
 # It takes no arguments: environment variables answer the questions in advance (README, Options).
 
 set -e
@@ -20,9 +23,12 @@ SS_YAML=compose.ss.yaml
 LS_YAML=compose.ls.yaml
 LS_LOCAL_YAML=compose.ls-local-model.yaml
 DEPS_YAML=compose.deps.yaml
+HOST_YAML=compose.host.yaml
+HOST_DIR=
 
 cleanup() {
-    rm -f "$MS_YAML" "$AS_YAML" "$SS_YAML" "$LS_YAML" "$LS_LOCAL_YAML" "$DEPS_YAML" compose.yaml.new compose.yaml.tmp
+    rm -f "$MS_YAML" "$AS_YAML" "$SS_YAML" "$LS_YAML" "$LS_LOCAL_YAML" "$DEPS_YAML" "$HOST_YAML" compose.yaml.new compose.yaml.tmp
+    [ -z "$HOST_DIR" ] || rm -rf "${HOST_DIR:?}"
 }
 
 trap cleanup EXIT
@@ -82,6 +88,7 @@ fi
 MODELS_DIR="${PRODUCT_HOME}/models"
 LOG_DIR="${PRODUCT_HOME}/logs"
 SSL_DIR="${PRODUCT_HOME}/etc/ssl"
+LINK_KEY="${PRODUCT_HOME}/etc/link-signing.key"
 METADATA_DIR="${PRODUCT_HOME}/metadata"
 VIDEOS_METADATA_DIR="${METADATA_DIR}/videos"
 TIMESCALEDB_METADATA_DIR="${METADATA_DIR}/pgdata"
@@ -188,8 +195,8 @@ fi
 # the installer asks, offering to keep what is installed now. It asks on the terminal, not on
 # the standard input: with `curl ... | sh` the standard input is this script itself. With no
 # terminal to ask on (cron, CI, `ssh host 'curl ... | sh'`) it keeps what is installed now.
-# START_CONTAINERS=yes pulls the images, writes compose.yaml and starts the containers; no only writes
-# the answers about the LLM service to the compose.yaml that is there. When it is not set, the
+# START_CONTAINERS=yes pulls the images, writes compose.yaml and starts the containers; no only changes
+# the LLM service's settings, and adds it to the compose.yaml that is there or removes it. When it is not set, the
 # installer asks, after its other questions; with no terminal to ask on, it is yes.
 if [ -n "$START_CONTAINERS" ]; then
     START_ANSWER=$(yes_or_no "$START_CONTAINERS")
@@ -285,11 +292,19 @@ fi
 # is the server's unless LS_LLM_MODEL names one.
 # A key, a model and an effort belong to one provider: another provider does not keep them.
 # When it is not set, the installer asks, offering what is installed now (Ollama on this box for
-# a new installation); with no terminal to ask on, it keeps what is installed now. The
-# compose.yaml the last run wrote holds the choice, the address, the model and the API key.
+# a new installation); with no terminal to ask on, it keeps what is installed now. LS_SETTINGS holds
+# the choice, the address, the model and the API key, by the names of the compose file.
+LS_SETTINGS="${PRODUCT_HOME}/etc/ls/settings.json"
 
-# A value of the compose.yaml the last run wrote ("" when it has none).
+# A setting of the installed LLM service ("" when it has none): LS_SETTINGS has it, else the
+# compose.yaml the last run wrote, which until 2026-12-25 held all of them.
 installed_value() {
+    LM_SETTING=$($SUDO cat "$LS_SETTINGS" 2>/dev/null | tr '\n' ' ' \
+        | sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\(\(\\\\.\|[^\"\\\\]\)*\)\".*/=\1/p" | sed 's/\\\(["\\\/]\)/\1/g')
+    if [ -n "$LM_SETTING" ]; then
+        printf '%s\n' "${LM_SETTING#=}"
+        return
+    fi
     # YAML writes "'" as "''" in single quotes; compose.yaml writes "$" as "$$". A comment may follow.
     sed -n "s/^ *$1: *//p" "$PRODUCT_HOME/compose.yaml" 2>/dev/null | head -n 1 | sed \
         -e "/^'/{ s/^'\(\(''\|[^']\)*\)'.*/\1/; s/''/'/g; b dollars" -e '}' \
@@ -676,6 +691,33 @@ if [ "$INSTALL_LS" = yes ] && [ -n "$LM_NAME" ]; then
     fi
 fi
 
+# Keeps the answers in LS_SETTINGS; the other settings in it stay. The Python of the acumen-ls image
+# writes it. It reads the values, one on a line, from its standard input: the API key is on no command
+# line. Only root and acumen-ls's user can read the file.
+LS_SETTINGS_WRITER='import json, os, pathlib, pwd, sys
+path = pathlib.Path("/settings/settings.json")
+settings = json.loads(path.read_text()) if path.exists() else {}
+for name, value in zip(sys.argv[1:], sys.stdin.read().split("\n")):
+    if value:
+        settings[name] = value
+    else:
+        settings.pop(name, None)
+new = path.with_suffix(".new")
+new.touch(0o600)
+new.write_text(json.dumps(settings, indent=2) + "\n")
+os.chown(new, pwd.getpwnam("acumen").pw_uid, -1)
+new.replace(path)'
+write_ls_settings() {
+    $SUDO mkdir -p "${LS_SETTINGS%/*}"
+    if ! printf '%s\n' "$LS_LLM_PROVIDER" "$LM_OLLAMA_URL" "$LM_LLAMACPP_URL" "$LM_KEY" "$LM_CHOSEN_MODEL" "$LM_EFFORT" \
+            | $SUDO docker run --rm -i --pull never --network none --user 0 -v "${LS_SETTINGS%/*}:/settings" \
+                --entrypoint python "$LS_IMAGE" -c "$LS_SETTINGS_WRITER" ACUMEN_LS_LLM_PROVIDER ACUMEN_LS_OLLAMA_URL \
+                ACUMEN_LS_LLAMACPP_URL ACUMEN_LS_LLM_API_KEY ACUMEN_LS_LLM_MODEL ACUMEN_LS_LLM_EFFORT; then
+        echo "The LLM service's settings could not be written to ${LS_SETTINGS}: nothing is changed." >&2
+        exit 1
+    fi
+}
+
 LS_CONTAINER="${PRODUCT_NAME}-ls"
 OLLAMA_CONTAINER="${PRODUCT_NAME}-ollama"
 image_env() {
@@ -766,8 +808,8 @@ if [ "$START_CONTAINERS" = ask ] && ( : </dev/tty ) 2>/dev/null; then
     if [ -e "$PRODUCT_HOME/compose.yaml" ]; then
         printf '%s\n' \
             "With yes, the images are pulled, the running Acumen containers, if any, stop and the new ones" \
-            "start: cameras, recording and analytics stop until they are back. With no, the answers are" \
-            "written to ${PRODUCT_HOME}/compose.yaml; nothing is pulled, stopped or started." >/dev/tty
+            "start: cameras, recording and analytics stop until they are back. With no, only the settings" \
+            "in ${PRODUCT_HOME} change; nothing is pulled, stopped or started." >/dev/tty
     fi
     START_CONTAINERS=
     while [ -z "$START_CONTAINERS" ]; do
@@ -779,13 +821,12 @@ elif [ "$START_CONTAINERS" = ask ]; then
     START_CONTAINERS=yes
 fi
 
-# No: the LLM service added to the compose.yaml that is there, changed in it or removed from it. Only
-# its own lines change, and where acumen-ms and acumen-as find it.
+# No: the LLM service's settings changed, or the LLM service added to the compose.yaml that is there or
+# removed from it. Only its own lines change there, and where acumen-ms and acumen-as find it.
 
-# Sets $2 of the service $1 to $3 in compose.yaml.new. With "add", a service without the line gets it;
-# else it must be there: the LLM service's compose.yaml has all its settings, empty or not.
+# Sets $2 of the service $1 to $3 in compose.yaml.new; a service without the line gets it.
 set_environment() {
-    LM_LINE="      $2: '$(printf '%s' "$3" | sed "s/'/''/g; s/\\$/\$\$/g")'" KEY="$2:" ADD="$4" awk -v service="  $1:" '
+    LM_LINE="      $2: '$3'" KEY="$2:" awk -v service="  $1:" '
         # The file is read twice: first for whether the line is there.
         FNR == 1 { pass++; services = found = environment = 0 }
         /^[^ #]/ { services = ($0 == "services:"); found = 0; environment = 0 }
@@ -794,13 +835,13 @@ set_environment() {
         pass == 1 { if (environment && $1 == ENVIRON["KEY"]) there = 1; next }
         environment && $1 == ENVIRON["KEY"] { print ENVIRON["LM_LINE"]; done = 1; next }
         { print }
-        environment && $0 == "    environment:" && !there && ENVIRON["ADD"] == "add" { print ENVIRON["LM_LINE"]; done = 1 }
+        environment && $0 == "    environment:" && !there { print ENVIRON["LM_LINE"]; done = 1 }
         END { exit !done }
     ' compose.yaml.new compose.yaml.new > compose.yaml.tmp || return 1
     cat compose.yaml.tmp > compose.yaml.new
 }
 
-# A setting of the installed LLM service, changed when it differs; $1 names it for the user.
+# Whether the answer $3 changes the setting $2 of the installed LLM service; $1 names it for the user.
 LM_CHANGED=no
 change_setting() {
     LM_OLD=$(installed_value "$2")
@@ -811,10 +852,6 @@ change_setting() {
     else
         echo "  $1: ${LM_OLD:-(default)} -> ${3:-(default)}"
     fi
-    if ! set_environment assistant "$2" "$3"; then
-        echo "$2 is not in the LLM service's environment in ${PRODUCT_HOME}/compose.yaml, which stays as it is." >&2
-        exit 1
-    fi
 }
 
 # Where acumen-ms and acumen-as find the LLM service ($1). Empty turns off what needs it: natural-language
@@ -822,7 +859,7 @@ change_setting() {
 set_ls_address() {
     for LM_USER in management analytics; do
         [ -n "$(service_value "$LM_USER" image)" ] || continue
-        if ! set_environment "$LM_USER" ACUMEN_LS_URL "$1" add; then
+        if ! set_environment "$LM_USER" ACUMEN_LS_URL "$1"; then
             echo "The service ${LM_USER} has no environment in ${PRODUCT_HOME}/compose.yaml, which stays as it is." >&2
             exit 1
         fi
@@ -849,7 +886,8 @@ add_services() {
     LM_PROJECT=$(sed -n 's/^name: *//p' compose.yaml | head -n 1)
     LM_FILES=
     for LM_FILE in "$@"; do LM_FILES="$LM_FILES -f $LM_FILE"; done
-    LM_ADDED=$($SUDO $COMPOSE ${LM_PROJECT:+-p "$LM_PROJECT"} $LM_FILES config)
+    LM_ADDED=$(LS_LLM_PROVIDER= LS_OLLAMA_URL= LS_LLAMACPP_URL= LS_LLM_API_KEY= LS_LLM_MODEL= LS_LLM_EFFORT= \
+        $SUDO $COMPOSE ${LM_PROJECT:+-p "$LM_PROJECT"} $LM_FILES config)
     SERVICES=$(printf '%s\n' "$LM_ADDED" | section services | awk '/^  [^ ]/ { skip = ($0 == "  timescaledb:") } !skip') \
     VOLUMES=$(printf '%s\n' "$LM_ADDED" | section volumes) awk '
         { print }
@@ -873,17 +911,11 @@ remove_service() {
 # The LLM service, with its language model, added to compose.yaml as an installation has it.
 add_llm_service() {
     image_file compose.yaml "$LS_YAML"
-    if ! grep -q 'ACUMEN_LS_LLM_PROVIDER' "$LS_YAML"; then
+    if ! grep -q '/acumen/etc/ls:ro' "$LS_YAML"; then
         echo "The image ${LS_IMAGE} is too old for these settings: ${PRODUCT_HOME}/compose.yaml stays as it is." >&2
         exit 1
     fi
     sed -i '/^name:/d' "$LS_YAML"
-    if [ "$LS_LLM_PROVIDER" = llamacpp ] && ! grep -q 'ACUMEN_LS_LLAMACPP_URL' "$LS_YAML"; then
-        echo "The image ${LS_IMAGE} is too old for LS_LLM_PROVIDER=llamacpp: ${PRODUCT_HOME}/compose.yaml stays as it is." >&2
-        exit 1
-    fi
-    export LS_LLM_PROVIDER LS_OLLAMA_URL="$LM_OLLAMA_URL" LS_LLAMACPP_URL="$LM_LLAMACPP_URL"
-    export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_CHOSEN_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
     cat > "$DEPS_YAML" <<'EOF'
 services:
   timescaledb:
@@ -906,10 +938,10 @@ EOF
 
 if [ "$START_CONTAINERS" = no ]; then
     if [ ! -e "$PRODUCT_HOME/compose.yaml" ]; then
-        echo "There is no ${PRODUCT_HOME}/compose.yaml to write the answers to: answer yes to install Acumen." >&2
+        echo "There is no ${PRODUCT_HOME}/compose.yaml, so nothing to change: answer yes to install Acumen." >&2
         exit 1
     fi
-    if [ "${LS_INSTALLED}:${INSTALL_LS}" = yes:yes ] && ! grep -q '^      ACUMEN_LS_LLM_PROVIDER:' "$PRODUCT_HOME/compose.yaml"; then
+    if [ "${LS_INSTALLED}:${INSTALL_LS}" = yes:yes ] && ! grep -q 'target: /opt/aicuda/acumen/etc/ls$' "$PRODUCT_HOME/compose.yaml"; then
         echo "The LLM service in ${PRODUCT_HOME}/compose.yaml is too old for these settings: answer yes to upgrade it." >&2
         exit 1
     fi
@@ -932,7 +964,7 @@ if [ "$START_CONTAINERS" = no ]; then
     OLLAMA_CONTAINER="${PRODUCT_NAME}-ollama"
     export LS_IMAGE PRODUCT_NAME
 
-    # The file holds the API key: the new one keeps its owner and mode.
+    # The new file keeps the owner and the mode.
     cp -p compose.yaml compose.yaml.new
     cp -p compose.yaml compose.yaml.tmp
     LM_OLLAMA_HERE=no
@@ -946,9 +978,7 @@ if [ "$START_CONTAINERS" = no ]; then
         yes:yes)
             change_setting "Language model" ACUMEN_LS_LLM_PROVIDER "$LS_LLM_PROVIDER"
             change_setting "Ollama server" ACUMEN_LS_OLLAMA_URL "$LM_OLLAMA_URL"
-            if [ "$LS_LLM_PROVIDER" = llamacpp ] || [ -n "$(installed_value ACUMEN_LS_LLAMACPP_URL)" ]; then
-                change_setting "llama.cpp server" ACUMEN_LS_LLAMACPP_URL "$LM_LLAMACPP_URL"
-            fi
+            change_setting "llama.cpp server" ACUMEN_LS_LLAMACPP_URL "$LM_LLAMACPP_URL"
             change_setting "API key" ACUMEN_LS_LLM_API_KEY "$LM_KEY"
             change_setting "Model" ACUMEN_LS_LLM_MODEL "$LM_CHOSEN_MODEL"
             change_setting "Effort" ACUMEN_LS_LLM_EFFORT "$LM_EFFORT"
@@ -980,17 +1010,30 @@ if [ "$START_CONTAINERS" = no ]; then
             set_ls_address "" ;;
     esac
     if [ "$LM_CHANGED" = no ]; then
-        echo "  none: ${PRODUCT_HOME}/compose.yaml stays as it is."
+        echo "  none: everything stays as it is."
         exit 0
     fi
     if ! $SUDO $COMPOSE -f compose.yaml.new config -q; then
         echo "The changed file is not valid: ${PRODUCT_HOME}/compose.yaml stays as it is." >&2
         exit 1
     fi
-    cp -p compose.yaml compose.yaml.bak
-    mv compose.yaml.new compose.yaml
-    echo "Wrote ${PRODUCT_HOME}/compose.yaml; the file before the change is compose.yaml.bak. To use it:"
-    echo "  cd ${PRODUCT_HOME} && ${SUDO:+sudo }$COMPOSE up -d --remove-orphans"
+    LM_USE=
+    if [ "$INSTALL_LS" = yes ]; then
+        write_ls_settings
+        echo "Wrote ${LS_SETTINGS}."
+        # A running LLM service reads it at its next start.
+        [ "$LS_INSTALLED" = no ] || LM_USE="${SUDO:+sudo }docker restart ${LS_CONTAINER}"
+    else
+        $SUDO rm -f "$LS_SETTINGS"
+    fi
+    if ! cmp -s compose.yaml compose.yaml.new; then
+        cp -p compose.yaml compose.yaml.bak
+        mv compose.yaml.new compose.yaml
+        echo "Wrote ${PRODUCT_HOME}/compose.yaml; the file before the change is compose.yaml.bak."
+        LM_USE="cd ${PRODUCT_HOME} && ${SUDO:+sudo }$COMPOSE up -d --remove-orphans${LM_USE:+ && ${LM_USE}}"
+    fi
+    echo "To use the changes:"
+    echo "  ${LM_USE}"
     if [ "$LM_OLLAMA_HERE" = no ] || [ "$LM_CHOSEN_MODEL" != "$LM_MODEL_INSTALLED" ]; then
         pull_ollama_model
     fi
@@ -1003,10 +1046,11 @@ $SUDO mkdir -p "$VIDEOS_METADATA_DIR" "$TIMESCALEDB_METADATA_DIR" \
 $SUDO touch "$LOG_DIR/supervisord.log"
 
 $SUDO chown -R 1000 "$TIMESCALEDB_METADATA_DIR"
-# Everything but an older installation's secrets/ (below). The services may be running: a file
-# they remove meanwhile (a picture written under a .part name, a recycled WAL segment) is skipped,
+# Everything but the private keys of acumen-ms (below), the LLM service's settings, with its API key,
+# and an older installation's secrets/ (below). The services may be running: a file they remove meanwhile (a picture written under a .part name, a recycled WAL segment) is skipped,
 # any other failure stops the installation. Links are left alone, as chmod -R leaves them.
-$SUDO find "$PRODUCT_HOME" -ignore_readdir_race -path "$PRODUCT_HOME/secrets" -prune \
+$SUDO find "$PRODUCT_HOME" -ignore_readdir_race \( -path "$PRODUCT_HOME/secrets" \
+        -o -path "${LS_SETTINGS%/*}" -o -path "$SSL_DIR" -o -path "$LINK_KEY" \) -prune \
     -o ! -type l ! -perm 0777 -exec sh -c '
         chmod 777 "$@" 2>/dev/null && exit 0
         for f; do
@@ -1023,6 +1067,16 @@ pull_image() {
 }
 pull_image "$MS_IMAGE"
 $SUDO docker run --rm $MS_IMAGE cat /opt/aicuda/acumen-ms/compose.yaml > "$MS_YAML"
+# Only acumen-ms reads its private keys: the web page's, in etc/ssl (in certificate.json too), and the one
+# that signs links. Its user owns them, also where an older acumen-ms made them as another user.
+MS_USER=$($SUDO docker run --rm --entrypoint=id "$MS_IMAGE" -u)
+$SUDO chown -R "$MS_USER" "$SSL_DIR"
+$SUDO chmod 700 "$SSL_DIR"
+$SUDO find "$SSL_DIR" -type f -exec chmod 600 {} +
+if $SUDO test -e "$LINK_KEY"; then
+    $SUDO chown "$MS_USER" "$LINK_KEY"
+    $SUDO chmod 600 "$LINK_KEY"
+fi
 pull_image "$AS_IMAGE"
 $SUDO docker run --rm --entrypoint=cat $AS_IMAGE /opt/aicuda/acumen-as/compose.yaml > "$AS_YAML"
 pull_image "$SS_IMAGE"
@@ -1036,9 +1090,7 @@ if [ "$INSTALL_LS" = yes ]; then
     sed -i '/^name:/d' "$LS_YAML"
     COMPOSE_FILES="$COMPOSE_FILES -f $LS_YAML"
     # The LLM service's language model. Ollama on this box: Ollama's service, from the image's
-    # compose.local-model.yaml, joins compose.yaml. Ollama on another machine, the Claude API or
-    # OpenRouter: the address, or the key and the model, go to the LLM service through its
-    # compose.yaml, which interpolates the variables below.
+    # compose.local-model.yaml, joins compose.yaml. The settings go to LS_SETTINGS.
     if [ "$LS_LLM_PROVIDER" != none ] && ! grep -q 'ACUMEN_LS_LLM_PROVIDER' "$LS_YAML"; then
         echo "Warning: this acumen-ls image is too old for LS_LLM_PROVIDER: it runs without a language model." >&2
         echo "Install a newer acumen-ls image for LS_LLM_PROVIDER=${LS_LLM_PROVIDER}." >&2
@@ -1050,12 +1102,22 @@ if [ "$INSTALL_LS" = yes ]; then
         LS_LLM_PROVIDER=none
         LM_LLAMACPP_URL=
     fi
-    export LS_LLM_PROVIDER LS_OLLAMA_URL="$LM_OLLAMA_URL" LS_LLAMACPP_URL="$LM_LLAMACPP_URL"
-    export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_CHOSEN_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
+    write_ls_settings
+    if grep -q '/acumen/etc/ls:ro' "$LS_YAML"; then
+        LS_COMPOSE_PROVIDER=none
+        LS_OLLAMA_URL= LS_LLAMACPP_URL= LS_LLM_API_KEY= LS_LLM_MODEL= LS_LLM_EFFORT=
+    else
+        # An acumen-ls image from before LS_SETTINGS has them in compose.yaml only.
+        LS_COMPOSE_PROVIDER=$LS_LLM_PROVIDER
+        export LS_OLLAMA_URL="$LM_OLLAMA_URL" LS_LLAMACPP_URL="$LM_LLAMACPP_URL"
+        export LS_LLM_API_KEY="$LM_KEY" LS_LLM_MODEL="$LM_CHOSEN_MODEL" LS_LLM_EFFORT="$LM_EFFORT"
+    fi
     if [ "$LS_LLM_PROVIDER" = ollama ] && [ -z "$LM_URL" ]; then
         $SUDO docker run --rm --entrypoint=cat $LS_IMAGE /opt/aicuda/acumen-ls/compose.local-model.yaml > "$LS_LOCAL_YAML"
         COMPOSE_FILES="$COMPOSE_FILES -f $LS_LOCAL_YAML"
     fi
+else
+    $SUDO rm -f "$LS_SETTINGS"
 fi
 
 # Dependencies between the products, merged last. Each image's compose.yaml names only its
@@ -1109,13 +1171,33 @@ if [ "$INSTALL_LS" = yes ]; then
 EOF
 fi
 
+# The Acumen host service, for the settings of this machine that acumen-ms changes: a systemd service
+# from the acumen-ms image, whose setup.sh installs it. acumen-ms reaches its socket through the group
+# acumen-host. Without it, everything else works. An older acumen-ms image has none.
+HOST_DIR=$(mktemp -d)
+if $SUDO docker run --rm --entrypoint=tar "$MS_IMAGE" -C /opt/aicuda/acumen-ms -cf - host-service > "$HOST_DIR/host-service.tar" 2>/dev/null; then
+    if tar -xf "$HOST_DIR/host-service.tar" -C "$HOST_DIR" && $SUDO sh "$HOST_DIR/host-service/setup.sh" install; then
+        cat > "$HOST_YAML" <<EOF
+services:
+  management:
+    group_add:
+      - "$(getent group acumen-host | cut -d: -f3)"
+    volumes:
+      - /run/acumen-host:/run/acumen-host:ro
+EOF
+        COMPOSE_FILES="$COMPOSE_FILES -f $HOST_YAML"
+    else
+        echo "Warning: the Acumen host service is not installed: acumen-ms cannot change this machine's settings." >&2
+    fi
+fi
+
 # Through a new file, so a merge that fails leaves the last installation's compose.yaml whole:
 # the next run reads from it whether the LLM service is installed.
-$SUDO $COMPOSE $COMPOSE_FILES -f "$DEPS_YAML" config > compose.yaml.new 2>/dev/null
+LS_LLM_PROVIDER=$LS_COMPOSE_PROVIDER $SUDO $COMPOSE $COMPOSE_FILES -f "$DEPS_YAML" config > compose.yaml.new 2>/dev/null
 mv compose.yaml.new compose.yaml
 # An installation of 2026-11-29 or 2026-11-30 kept the LLM service's secrets in secrets/ls: the
 # token and the certificate of a language model service, or the Claude API key, which is in
-# compose.yaml now.
+# LS_SETTINGS now.
 $SUDO rm -rf "$PRODUCT_HOME/secrets/ls"
 $SUDO rmdir "$PRODUCT_HOME/secrets" 2>/dev/null || true
 $SUDO $COMPOSE down --remove-orphans
