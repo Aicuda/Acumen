@@ -780,9 +780,14 @@ check_language_model() {
         else
             LM_WHERE="the Ollama server at ${LM_URL}"
         fi
+        # On a new installation the LLM service first waits for acumen-ms to save the time zone, up to
+        # 5 minutes; otherwise it answers within seconds.
+        echo "Checking the language model..."
         LM_STATE=
-        for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-            LM_STATE=$($SUDO docker exec "$LS_CONTAINER" python -c "$LM_HEALTH" 2>/dev/null) && break
+        LM_TRIES=0
+        until LM_STATE=$($SUDO docker exec "$LS_CONTAINER" python -c "$LM_HEALTH" 2>/dev/null); do
+            LM_TRIES=$((LM_TRIES + 1))
+            [ "$LM_TRIES" -lt 165 ] || break
             sleep 2
         done
         case "$LM_STATE" in

@@ -108,7 +108,7 @@ If the web page cannot be reached at the port that was set, put another port in 
 
 ## The host service
 
-acumen-ms runs in a container and cannot change the settings of the machine itself. For that, the installer sets up a small systemd service from the acumen-ms image, `acumen-host`. Today it changes the machine's network settings (System → Network) and its clock, kept by NTP or set by hand (System → Time). It runs as root and carries out a fixed list of operations, no other commands. Only root and members of the group `acumen-host` can call it; the installer gives that group to the acumen-ms container.
+acumen-ms runs in a container and cannot change the settings of the machine itself. For that, the installer sets up a small systemd service from the acumen-ms image, `acumen-host`. Today it changes the machine's network settings (System → Network) and its clock, kept by NTP or set by hand (System → Time), and restarts Acumen's containers (System → Upgrade & Reset). It runs as root and carries out a fixed list of operations, no other commands. Only root and members of the group `acumen-host` can call it; the installer gives that group to the acumen-ms container.
 
 It needs systemd and the package `python3-dbus`. The network settings also need Netplan and `python3-yaml`. The clock needs systemd-timesyncd, or chrony with the folder `/etc/chrony/sources.d`; Ubuntu has one of the two. Without them the installation goes on, everything else works, and the page says why it cannot change the settings.
 
