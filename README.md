@@ -24,11 +24,21 @@ curl -fsSL https://raw.githubusercontent.com/Aicuda/Acumen/refs/heads/main/insta
 
 To upgrade or switch versions, run the installer again with the new `IMAGE_TAG`. It replaces the containers and keeps the configuration and data in `PRODUCT_HOME`. Pass the same options as the first installation, such as `OEM` and `IMAGE_PREFIX`: the installer does not remember them, and without `OEM` an OEM installation is replaced by the non-OEM acumen-ms. The LLM service is the exception: the installer finds out whether it is installed and offers to keep it, with its language model (Ollama with its server, the Claude API or OpenRouter with its key and model, or none). See [Installing the LLM service](#installing-the-llm-service).
 
-The installer works in three steps:
+The installer shows its progress step by step:
 
-1. It asks about the LLM service.
-2. It asks whether to pull the images and start the containers.
-3. With yes, it pulls the images, writes `compose.yaml` and starts the containers. It asks nothing more. With no, it only changes the settings, see [Changing the settings without an upgrade](#changing-the-settings-without-an-upgrade).
+1. **Requirements**: it checks that Docker Compose is there.
+2. **Configuration**: it asks its questions, about the metadata image (first installation only) and the LLM service. The last one is whether to pull the images and start the containers. It asks nothing after that.
+
+With yes, it goes on with:
+
+3. **Directories**: it makes the folders in `PRODUCT_HOME` and, if asked for, the metadata image.
+4. **Images**: it pulls the images.
+5. **Settings**: it gives each folder to [the container that writes to it](#who-owns-the-files), writes the settings and `compose.yaml`, and sets up [the host service](#the-host-service).
+6. **Containers**: it starts the containers, checks the language model and lists what is installed.
+
+With no, step 3 is **Settings**, the last one: it only changes the settings, see [Changing the settings without an upgrade](#changing-the-settings-without-an-upgrade).
+
+Each line of the installer starts with its kind: `[INFO]`, `[OK]`, `[INPUT]` (a question), `[WARN]` (the installation goes on) or `[ERROR]` (the installer stops). Lines without one come from Docker and the other programs it runs. Warnings and errors go to the standard error.
 
 If an image of that version can't be found, the installer stops before it touches the running containers.
 
@@ -102,9 +112,22 @@ Each is a JSON object with the names that `compose.yaml` has under the service's
 
 Other settings can be added by hand; acumen-ms and the installer leave them as they are. They are used from the next start of the container, `sudo docker restart acumen-ms` or `acumen-ls`, whose log names the settings it took from the file. A file that is not valid JSON is not used, and the log says so.
 
-The private keys in `etc`, those of the web page in `etc/ssl` and `link-signing.key`, are readable only by root and acumen-ms. The installer sets this each time it installs or upgrades.
-
 If the web page cannot be reached at the port that was set, put another port in `etc/ms/settings.json`, or remove the line for the default, 38443, and restart acumen-ms.
+
+### Who owns the files
+
+Each folder in `PRODUCT_HOME` belongs to the user of the container that writes to it. Other users of the machine can read most files but change none, so use `sudo` to edit one:
+
+| Folder or file | Owner |
+|---|---|
+| `etc`, `logs`, `models`, and in `metadata`: `videos`, `snapshots`, `floorplans`, `maps` | acumen-ms (user 101) |
+| `metadata/pgdata`, the database | TimescaleDB (user 1000); nobody else can read it |
+| `metadata/media`, the pictures, and `metadata/recordings` | root: acumen-as and acumen-ss run as root |
+| `compose.yaml`, `install.sh` | root |
+
+- Only root and acumen-ms can read the private keys: those of the web page in `etc/ssl`, and `etc/link-signing.key`. Only root and the LLM service can read `etc/ls/settings.json`.
+- The installer sets the owners each time it installs or upgrades. Earlier installers let every user of the machine change every file (mode 777); the next upgrade ends that. It closes the folders of the pictures and recordings, but leaves the files in them as they are, because there can be millions.
+- On a disk where owners cannot be set, such as some network shares, a folder that every user can write to stays so, with a warning. If acumen-ms could not write there, the installer stops before it touches the running containers.
 
 ## The host service
 
