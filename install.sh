@@ -1262,12 +1262,16 @@ change_found() {
 }
 
 # Gives the folder $1, with what is in it, to the user $2: no other user but root can write there then.
-# The LLM service's settings in etc/ls are not part of it (write_ls_settings).
+# The LLM service's settings in etc/ls are not part of it (write_ls_settings). OPEN_FOLDERS are those whose
+# owner cannot be set: they are tried, and warned about, once.
+OPEN_FOLDERS=
 give_folder() {
+    case "$OPEN_FOLDERS" in *":$1:"*) return 0 ;; esac
     if change_found "chown -h" "$2" "$1" -path "$1/./ls" -prune -o ! -user "$2"; then
         change_found chmod go-w "$1" -path "$1/./ls" -prune -o -perm -0002
     elif [ -n "$($SUDO find "$1/." -maxdepth 0 -perm -0002)" ]; then
         warn "The owner of ${1} cannot be set on its disk, so every user of this machine can still write there."
+        OPEN_FOLDERS="${OPEN_FOLDERS}:$1:"
     else
         fail "The owner of ${1} cannot be set to the user ${2}, whose container writes there."
     fi
@@ -1285,18 +1289,43 @@ give_folder() {
 set_owners() {
     info "Setting the owners of the folders in ${PRODUCT_HOME}"
     MS_USER=$($SUDO docker run --rm --entrypoint=id "$MS_IMAGE" -u)
+    reserve_ms_user
     $SUDO chown root "$PRODUCT_HOME/."
     [ ! -f "$PRODUCT_HOME/install.sh" ] || $SUDO chown root "$PRODUCT_HOME/install.sh"
-    $SUDO chown "$MS_USER" "$METADATA_DIR/."
-    for FOLDER in "${PRODUCT_HOME}/etc" "$LOG_DIR" "$MODELS_DIR" "$VIDEOS_METADATA_DIR" "$SNAPSHOTS_METADATA_DIR" \
-            "$FLOORPLANS_METADATA_DIR" "$MAPS_METADATA_DIR"; do
-        give_folder "$FOLDER" "$MS_USER"
-    done
+    give_ms_folders
     give_folder "$TIMESCALEDB_METADATA_DIR" 1000
     $SUDO chmod 700 "$TIMESCALEDB_METADATA_DIR/."
     close_root_folders
     protect_private_keys
     ok "Each folder belongs to the container that writes to it."
+}
+
+give_ms_folders() {
+    $SUDO chown "$MS_USER" "$METADATA_DIR/."
+    for FOLDER in "${PRODUCT_HOME}/etc" "$LOG_DIR" "$MODELS_DIR" "$VIDEOS_METADATA_DIR" "$SNAPSHOTS_METADATA_DIR" \
+            "$FLOORPLANS_METADATA_DIR" "$MAPS_METADATA_DIR"; do
+        give_folder "$FOLDER" "$MS_USER"
+    done
+}
+
+# Reserves the number of acumen-ms's user on this machine: while the user acumen-ms has it here, no other
+# user gets it, and the folders show that name. The number is the image's. An older image has 101, a number of
+# the machine's own users, which is left as it is.
+reserve_ms_user() {
+    [ "$MS_USER" -ge 1000 ] || return 0
+    NUMBER_HOLDER=$(getent passwd "$MS_USER" | cut -d: -f1)
+    [ "$NUMBER_HOLDER" != acumen-ms ] || return 0
+    if [ -n "$NUMBER_HOLDER" ]; then
+        warn "The user ${NUMBER_HOLDER} of this machine has the number ${MS_USER}, which acumen-ms uses too:" \
+            "${NUMBER_HOLDER} can change Acumen's files and read its private keys."
+    elif REASON=$({ getent group "$MS_USER" || $SUDO groupadd --system --gid "$MS_USER" acumen-ms; } 2>&1 &&
+            $SUDO useradd --system --uid "$MS_USER" --gid "$MS_USER" --no-create-home --home-dir /nonexistent \
+                --shell /usr/sbin/nologin acumen-ms 2>&1); then
+        ok "Made the user acumen-ms (${MS_USER}), who cannot log in: the owner of acumen-ms's folders."
+    else
+        warn "The user acumen-ms could not be made, so its folders show the number ${MS_USER} as their owner:" \
+            "$(echo "$REASON" | tail -n 1)"
+    fi
 }
 
 # What root owns is closed to the others. There can be millions of pictures and recordings, and on a slow
@@ -1446,10 +1475,11 @@ start_containers() {
     info "Stopping the running containers, if any"
     $SUDO $COMPOSE down --remove-orphans
     info "Starting the containers"
-    # On a new installation models is empty. Docker fills it from the images when it makes the containers,
-    # and gives it the owner it has there: acumen-ms gets it back before they start.
+    # Before they start, acumen-ms gets its folders once more. On a new installation models is empty: Docker
+    # fills it from the images when it makes the containers, and gives it the owner it has there. And an older
+    # acumen-ms, whose user had another number, may have written files until it stopped.
     $SUDO $COMPOSE up --no-start
-    give_folder "$MODELS_DIR" "$MS_USER"
+    give_ms_folders
     $SUDO $COMPOSE up -d
     ok "The containers are started."
 }
@@ -1506,10 +1536,11 @@ main() {
     pull_images
 
     step "Settings"
-    set_owners
     save_llm_settings
     install_host_service
     write_compose_file
+    # Last: from here on, a running acumen-ms whose user has another number cannot write any more.
+    set_owners
 
     step "Containers"
     start_containers

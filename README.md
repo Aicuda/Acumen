@@ -33,7 +33,7 @@ With yes, it goes on with:
 
 3. **Directories**: it makes the folders in `PRODUCT_HOME` and, if asked for, the metadata image.
 4. **Images**: it pulls the images.
-5. **Settings**: it gives each folder to [the container that writes to it](#who-owns-the-files), writes the settings and `compose.yaml`, and sets up [the host service](#the-host-service).
+5. **Settings**: it writes the settings and `compose.yaml`, sets up [the host service](#the-host-service), and gives each folder to [the container that writes to it](#who-owns-the-files).
 6. **Containers**: it starts the containers, checks the language model and lists what is installed.
 
 With no, step 3 is **Settings**, the last one: it only changes the settings, see [Changing the settings without an upgrade](#changing-the-settings-without-an-upgrade).
@@ -120,11 +120,13 @@ Each folder in `PRODUCT_HOME` belongs to the user of the container that writes t
 
 | Folder or file | Owner |
 |---|---|
-| `etc`, `logs`, `models`, and in `metadata`: `videos`, `snapshots`, `floorplans`, `maps` | acumen-ms (user 101) |
+| `etc`, `logs`, `models`, and in `metadata`: `videos`, `snapshots`, `floorplans`, `maps` | acumen-ms (user 61001) |
 | `metadata/pgdata`, the database | TimescaleDB (user 1000); nobody else can read it |
 | `metadata/media`, the pictures, and `metadata/recordings` | root: acumen-as and acumen-ss run as root |
 | `compose.yaml`, `install.sh` | root |
 
+- The installer makes the user `acumen-ms` with the number 61001 on the machine, so that no other user gets that number. Nobody can log in as `acumen-ms`. If another user already has the number, the installer goes on with a warning that names that user, who can then change these files too.
+- Older acumen-ms images run as user 101, a number of the system's own users. With such an image the folders belong to 101, and no user is made. The upgrade to a newer image changes the owner.
 - Only root and acumen-ms can read the private keys: those of the web page in `etc/ssl`, and `etc/link-signing.key`. Only root and the LLM service can read `etc/ls/settings.json`.
 - The installer sets the owners each time it installs or upgrades. Earlier installers let every user of the machine change every file (mode 777); the next upgrade ends that. It closes the folders of the pictures and recordings, but leaves the files in them as they are, because there can be millions.
 - On a disk where owners cannot be set, such as some network shares, a folder that every user can write to stays so, with a warning. If acumen-ms could not write there, the installer stops before it touches the running containers.
