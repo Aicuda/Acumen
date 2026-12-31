@@ -372,6 +372,13 @@ create_metadata_image() {
     $SUDO mkfs.ext4 "$METADATA_IMG"
     $SUDO mkdir -p "$METADATA_DIR"
     $SUDO mount -o loop "$METADATA_IMG" "$METADATA_DIR"
+    FSTAB_ENTRY="$METADATA_IMG $METADATA_DIR ext4 loop,nofail 0 0"
+    if ! grep -qF "$METADATA_IMG" /etc/fstab 2>/dev/null; then
+        # An fstab line ends where the next one begins: if the file has no last newline,
+        # its last line would join ours. Close it first.
+        [ -z "$(tail -c1 /etc/fstab 2>/dev/null)" ] || echo "" | $SUDO tee -a /etc/fstab >/dev/null
+        echo "$FSTAB_ENTRY" | $SUDO tee -a /etc/fstab >/dev/null
+    fi
     ok "The metadata image is mounted on ${METADATA_DIR}."
 }
 
