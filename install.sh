@@ -18,7 +18,8 @@
 #   3. Directories     makes the folders of PRODUCT_HOME and, if asked for, the metadata image.
 #   4. Images          pulls the images.
 #   5. Settings        writes the settings and compose.yaml, and sets up the host service.
-#   6. Containers      starts the containers and checks the language model.
+#   6. Containers      moves the database if it is in its old folder, starts the containers and checks the
+#                      language model.
 #   With no:
 #   3. Settings        changes the settings of the LLM service; nothing is pulled or started.
 #
@@ -29,8 +30,8 @@
 #   Each folder belongs to the user of the container that writes to it (set_owners).
 #
 # Parts of this script:
-#   Options, Output, Input, Exit, compose.yaml, Requirements, Metadata image, LLM service, Language
-#   model, Settings only, Installation, Main
+#   Options, Output, Input, Exit, compose.yaml, Requirements, Database, Metadata image, LLM service,
+#   Language model, Settings only, Installation, Main
 #
 # Everything is in functions and the last line calls main, so a download that breaks off runs nothing.
 
@@ -75,14 +76,13 @@ load_options() {
     LOG_DIR="${PRODUCT_HOME}/logs"
     SSL_DIR="${PRODUCT_HOME}/etc/ssl"
     LINK_KEY="${PRODUCT_HOME}/etc/link-signing.key"
+    DATABASE_DIR="${PRODUCT_HOME}/pgdata"
     LS_SETTINGS="${PRODUCT_HOME}/etc/ls/settings.json"
     METADATA_DIR="${PRODUCT_HOME}/metadata"
     VIDEOS_METADATA_DIR="${METADATA_DIR}/videos"
-    TIMESCALEDB_METADATA_DIR="${METADATA_DIR}/pgdata"
+    OLD_DATABASE_DIR="${METADATA_DIR}/pgdata"
     RECORDINGS_METADATA_DIR="${METADATA_DIR}/recordings"
     SNAPSHOTS_METADATA_DIR="${METADATA_DIR}/snapshots"
-    FLOORPLANS_METADATA_DIR="${METADATA_DIR}/floorplans"
-    MAPS_METADATA_DIR="${METADATA_DIR}/maps"
     METADATA_IMG="${PRODUCT_HOME}/metadata.img"
     METADATA_IMG_SIZE=500G
 
@@ -316,15 +316,155 @@ check_requirements() {
 }
 
 # ==================================================================================================
+# Database: TimescaleDB's files, in DATABASE_DIR, which may be a link to a folder on another disk. Until
+# 2027-01-01 they were in OLD_DATABASE_DIR, among the pictures. An upgrade moves them, and leaves a link to
+# them there: a compose.yaml or an installer from before then still finds them.
+# ==================================================================================================
+
+# TimescaleDB creates the database when its container starts for the first time.
+has_database() { $SUDO test -f "$1/PG_VERSION"; }
+
+same_folder() { [ "$($SUDO readlink -f "$1")" = "$($SUDO readlink -f "$2")" ]; }
+
+# The disk a folder is on, and where that is mounted.
+disk_of() { $SUDO df -P "$1" | tail -n 1 | sed 's/ .*% / /'; }
+
+gigabytes() { awk -v kb="$1" 'BEGIN { printf "%.1f GB", kb / 1048576 }'; }
+
+# The folder the database is in, to DATABASE_NOW: empty before the first installation.
+find_database() {
+    DATABASE_NOW=
+    for FOLDER in "$DATABASE_DIR" "$OLD_DATABASE_DIR"; do
+        if has_database "$FOLDER"; then
+            DATABASE_NOW=$FOLDER
+            return 0
+        fi
+        # A link to another disk that is not mounted: this is no new installation.
+        LINKED_TO=$($SUDO readlink "$FOLDER") || continue
+        [ "$LINKED_TO" = "$DATABASE_DIR" ] || $SUDO test -e "$FOLDER" \
+            || fail "${FOLDER} is a link to ${LINKED_TO}, which is not there. If the database is on another disk," \
+                "mount it. Then run the installer again."
+    done
+}
+
+# Whether the database has to move, to DATABASE_MOVE. Stops, before anything changes, where that is not clear.
+check_database() {
+    DATABASE_MOVE=no DATABASE_COPY=no DATABASE_KEPT=
+    if has_database "$OLD_DATABASE_DIR"; then
+        if has_database "$DATABASE_DIR"; then
+            same_folder "$DATABASE_DIR" "$OLD_DATABASE_DIR" \
+                || fail "There are two databases, in ${DATABASE_DIR} and in ${OLD_DATABASE_DIR}." \
+                    "Move the one that is not used to another folder, then run the installer again."
+        elif $SUDO test -e "$DATABASE_DIR" && [ -n "$($SUDO ls -A "$DATABASE_DIR")" ]; then
+            fail "${DATABASE_DIR} is not empty, but there is no database in it. Move it away, then run the" \
+                "installer again: the database in ${OLD_DATABASE_DIR} moves there."
+        fi
+        # Where the old folder is a link, somebody chose the disk: the database stays on it (link_database).
+        $SUDO test -L "$OLD_DATABASE_DIR" || DATABASE_MOVE=yes
+    fi
+    [ "$DATABASE_MOVE" = yes ] || return 0
+    # A copy of a database that runs is worth nothing. This installation's own container is stopped first.
+    DATABASE_USER=$($SUDO docker ps --filter "volume=$OLD_DATABASE_DIR" \
+        --filter "volume=$($SUDO readlink -f "$OLD_DATABASE_DIR")" --format '{{.Names}}' \
+        | grep -vxF "${PRODUCT_NAME}-timescaledb" | head -n 1) || true
+    [ -z "$DATABASE_USER" ] \
+        || fail "The container ${DATABASE_USER} uses the database in ${OLD_DATABASE_DIR}, which has to move to" \
+            "${DATABASE_DIR}. Stop that container, then run the installer again."
+}
+
+# The links that lead to the database: from its folder, where somebody has put it on a disk of its choice, and
+# from its old folder.
+link_database() {
+    if ! $SUDO test -e "$DATABASE_DIR"; then
+        $SUDO ln -s "$($SUDO readlink -f "$OLD_DATABASE_DIR")" "$DATABASE_DIR"
+    elif ! $SUDO test -L "$OLD_DATABASE_DIR"; then
+        # An empty folder is from before; anything else stays.
+        $SUDO rmdir "$OLD_DATABASE_DIR" 2>/dev/null || true
+        $SUDO test -e "$OLD_DATABASE_DIR" || $SUDO ln -s "$DATABASE_DIR" "$OLD_DATABASE_DIR"
+    fi
+}
+
+# On the same disk, the database's folder gets another name. To another disk it is copied: where there is no
+# room for it, it stays. After the pull, which takes room too, and before compose.yaml changes.
+plan_database_move() {
+    [ "$DATABASE_MOVE" = yes ] || return 0
+    [ "$(disk_of "$OLD_DATABASE_DIR")" != "$(disk_of "$PRODUCT_HOME")" ] || return 0
+    DATABASE_COPY=yes
+    # The database may be running: a file it removes meanwhile does not count.
+    DATABASE_SIZE=$($SUDO du -sk "$OLD_DATABASE_DIR/." 2>/dev/null | cut -f1)
+    DATABASE_FREE=$($SUDO df -Pk "$PRODUCT_HOME" | awk 'NR == 2 { print $4 }')
+    # 5 GB are left free, for the logs and the results until the next pictures are deleted.
+    DATABASE_NEEDS=$((DATABASE_SIZE + 5 * 1048576))
+    if [ "$DATABASE_FREE" -lt "$DATABASE_NEEDS" ]; then
+        DATABASE_MOVE=no
+        keep_old_database "the disk of ${PRODUCT_HOME} has $(gigabytes "$DATABASE_FREE") free, and it needs" \
+            "$(gigabytes "$DATABASE_NEEDS")."
+    fi
+}
+
+# The database stays in its old folder, because of $@: a link leads to it from DATABASE_DIR, which compose.yaml names.
+keep_old_database() {
+    warn "The database stays in ${OLD_DATABASE_DIR}:" "$@" "The next run of the installer tries again to move it."
+    $SUDO test -L "$DATABASE_DIR" || ! $SUDO test -d "$DATABASE_DIR" || $SUDO rmdir "$DATABASE_DIR"
+    $SUDO test -L "$DATABASE_DIR" || $SUDO ln -s "$OLD_DATABASE_DIR" "$DATABASE_DIR"
+}
+
+# Moves the database from its old folder to DATABASE_DIR. No container runs.
+move_database() {
+    [ "$DATABASE_MOVE" = yes ] || return 0
+    if [ "$DATABASE_COPY" = yes ]; then
+        info "Copying the database, $(gigabytes "$DATABASE_SIZE"), from ${OLD_DATABASE_DIR} to ${DATABASE_DIR}"
+        if ! copy_database "$OLD_DATABASE_DIR" "$DATABASE_DIR.copy"; then
+            $SUDO rm -rf "$DATABASE_DIR.copy"
+            keep_old_database "it could not be copied to ${DATABASE_DIR}."
+            return 0
+        fi
+    fi
+    # What is there now: nothing, a link to the old folder, or an empty folder that Docker made.
+    if $SUDO test -L "$DATABASE_DIR"; then
+        $SUDO rm "$DATABASE_DIR"
+    elif $SUDO test -d "$DATABASE_DIR"; then
+        $SUDO rmdir "$DATABASE_DIR"
+    fi
+    if [ "$DATABASE_COPY" = yes ]; then
+        DATABASE_KEPT="$OLD_DATABASE_DIR.old"
+        ! $SUDO test -e "$DATABASE_KEPT" || DATABASE_KEPT="$DATABASE_KEPT.$(date +%Y%m%d%H%M%S)"
+        $SUDO mv "$DATABASE_DIR.copy" "$DATABASE_DIR"
+        $SUDO mv "$OLD_DATABASE_DIR" "$DATABASE_KEPT"
+    else
+        $SUDO mv "$OLD_DATABASE_DIR" "$DATABASE_DIR"
+    fi
+    link_database
+    ok "The database is in ${DATABASE_DIR} now."
+}
+
+# Copies the folder $1 to $2, with the owners, and checks that every file is there in its full size.
+copy_database() {
+    # Left by a run that was interrupted: the database is still in $1.
+    $SUDO rm -rf "$2"
+    $SUDO cp -a "$1" "$2" || return 1
+    $SUDO sync -f "$2" || return 1
+    [ "$(list_files "$1")" = "$(list_files "$2")" ]
+}
+
+list_files() { $SUDO find "$1/." -type f -printf '%s %P\n' | sort | cksum; }
+
+# ==================================================================================================
 # Metadata image: a file with a file system of its own for METADATA_DIR, offered to a first
-# installation, one without a database: PG_VERSION in the TimescaleDB data directory shows one.
-# TimescaleDB creates the database when its container starts.
+# installation, one without a database.
 # ==================================================================================================
 
 ask_metadata_image() {
     METADATA_IMG_CREATE=no
-    if $SUDO test -f "$TIMESCALEDB_METADATA_DIR/PG_VERSION"; then
-        info "The database in ${TIMESCALEDB_METADATA_DIR} is kept."
+    find_database
+    if [ -n "$DATABASE_NOW" ]; then
+        info "The database in ${DATABASE_NOW} is kept."
+        # The link to the database is in METADATA_DIR: without it, that is not the folder with the pictures.
+        if [ -e "$METADATA_IMG" ] && ! $SUDO test -L "$OLD_DATABASE_DIR" && [ "$DATABASE_NOW" = "$DATABASE_DIR" ] \
+                && ! grep -qF " $(readlink -f "$METADATA_DIR") " /proc/mounts; then
+            fail "The metadata image ${METADATA_IMG}, which holds the pictures, is not mounted on ${METADATA_DIR}." \
+                "Mount it, then run the installer again."
+        fi
         return 0
     fi
     # Only an installation needs it.
@@ -1196,9 +1336,12 @@ ask_start_containers() {
 
 prepare_directories() {
     # Every container can read them, also where root's umask is stricter.
-    $SUDO sh -c 'umask 022; mkdir -p "$@"' sh "$MODELS_DIR" "$LOG_DIR" "$SSL_DIR" "$TIMESCALEDB_METADATA_DIR" \
-        "$VIDEOS_METADATA_DIR" "$SNAPSHOTS_METADATA_DIR" "$FLOORPLANS_METADATA_DIR" "$MAPS_METADATA_DIR" \
-        "$RECORDINGS_METADATA_DIR"
+    $SUDO sh -c 'umask 022; mkdir -p "$@"' sh "$MODELS_DIR" "$LOG_DIR" "$SSL_DIR" \
+        "$VIDEOS_METADATA_DIR" "$SNAPSHOTS_METADATA_DIR" "$RECORDINGS_METADATA_DIR"
+    [ -n "$DATABASE_NOW" ] || $SUDO mkdir -p "$DATABASE_DIR"
+    [ "$DATABASE_MOVE" = yes ] || link_database
+    # Nothing uses these two: the floor plans and the maps are in etc.
+    $SUDO rmdir "$METADATA_DIR/floorplans" "$METADATA_DIR/maps" 2>/dev/null || true
     # acumen-ms, acumen-as and acumen-ss all write to it. The last two run as root: a file they made,
     # acumen-ms could not open.
     $SUDO touch "$LOG_DIR/supervisord.log"
@@ -1286,8 +1429,8 @@ give_folder() {
 
 # Who writes where, and so owns it:
 #
-#   acumen-ms      etc, logs, models and metadata, with videos, snapshots, floorplans and maps in it
-#   timescaledb    metadata/pgdata
+#   acumen-ms      etc, logs, models and metadata, with videos and snapshots in it
+#   timescaledb    pgdata
 #   root           the rest. acumen-as and acumen-ss run as root: metadata/media, metadata/recordings and
 #                  their logs. compose.yaml and install.sh, which root runs.
 #
@@ -1300,8 +1443,9 @@ set_owners() {
     $SUDO chown root "$PRODUCT_HOME/."
     [ ! -f "$PRODUCT_HOME/install.sh" ] || $SUDO chown root "$PRODUCT_HOME/install.sh"
     give_ms_folders
-    give_folder "$TIMESCALEDB_METADATA_DIR" 1000
-    $SUDO chmod 700 "$TIMESCALEDB_METADATA_DIR/."
+    # Before it moves (move_database), which changes no owner.
+    give_folder "${DATABASE_NOW:-$DATABASE_DIR}" 1000
+    $SUDO chmod 700 "${DATABASE_NOW:-$DATABASE_DIR}/."
     close_root_folders
     protect_private_keys
     ok "Each folder belongs to the container that writes to it."
@@ -1309,8 +1453,7 @@ set_owners() {
 
 give_ms_folders() {
     $SUDO chown "$MS_USER" "$METADATA_DIR/."
-    for FOLDER in "${PRODUCT_HOME}/etc" "$LOG_DIR" "$MODELS_DIR" "$VIDEOS_METADATA_DIR" "$SNAPSHOTS_METADATA_DIR" \
-            "$FLOORPLANS_METADATA_DIR" "$MAPS_METADATA_DIR"; do
+    for FOLDER in "${PRODUCT_HOME}/etc" "$LOG_DIR" "$MODELS_DIR" "$VIDEOS_METADATA_DIR" "$SNAPSHOTS_METADATA_DIR"; do
         give_folder "$FOLDER" "$MS_USER"
     done
 }
@@ -1342,11 +1485,11 @@ close_root_folders() {
     IN_HOME="$PRODUCT_HOME/."
     IN_METADATA="$METADATA_DIR/."
     if ! change_found chmod go-w "$PRODUCT_HOME" \
-            \( -path "$IN_HOME/etc" -o -path "$IN_HOME/logs" -o -path "$IN_HOME/models" -o -path "$IN_HOME/metadata" \) -prune \
+            \( -path "$IN_HOME/etc" -o -path "$IN_HOME/logs" -o -path "$IN_HOME/models" -o -path "$IN_HOME/metadata" \
+                -o -path "$IN_HOME/pgdata" \) -prune \
             -o -perm -0002 \
         || ! change_found chmod go-w "$METADATA_DIR" \
-            \( -path "$IN_METADATA/videos" -o -path "$IN_METADATA/snapshots" -o -path "$IN_METADATA/floorplans" \
-                -o -path "$IN_METADATA/maps" -o -path "$IN_METADATA/pgdata" \) -prune \
+            \( -path "$IN_METADATA/videos" -o -path "$IN_METADATA/snapshots" -o -path "$IN_METADATA/pgdata" \) -prune \
             -o \( \( -path "$IN_METADATA/media/*" -o -path "$IN_METADATA/recordings/*" \) -type d -links 2 -prune -o -path "*" \) \
                 ! \( \( -path "$IN_METADATA/media/*" -o -path "$IN_METADATA/recordings/*" \) ! -type d \) -perm -0002; then
         warn "Some folders in ${PRODUCT_HOME} could not be closed: every user of this machine can still write there."
@@ -1477,10 +1620,22 @@ write_compose_file() {
     $SUDO rmdir "$PRODUCT_HOME/secrets" 2>/dev/null || true
 }
 
+# The database stops last and gets two minutes to write what it still holds in memory. Its container may have been
+# made with less, 10 seconds until 2027-01-01, in which a busy disk does not get it written.
+stop_containers() {
+    info "Stopping the running containers, if any"
+    DATABASE_CONTAINER=$($SUDO docker ps -q --filter "name=^${PRODUCT_NAME}-timescaledb\$")
+    if [ -n "$DATABASE_CONTAINER" ]; then
+        $SUDO $COMPOSE stop $($SUDO $COMPOSE config --services | grep -vx timescaledb)
+        $SUDO docker stop -t 120 "$DATABASE_CONTAINER" >/dev/null
+    fi
+    $SUDO $COMPOSE down --remove-orphans
+}
+
 start_containers() {
     cd "$PRODUCT_HOME"
-    info "Stopping the running containers, if any"
-    $SUDO $COMPOSE down --remove-orphans
+    stop_containers
+    move_database
     info "Starting the containers"
     # Before they start, acumen-ms gets its folders once more. On a new installation models is empty: Docker
     # fills it from the images when it makes the containers, and gives it the owner it has there. And an older
@@ -1489,6 +1644,8 @@ start_containers() {
     give_ms_folders
     $SUDO $COMPOSE up -d
     ok "The containers are started."
+    [ -z "$DATABASE_KEPT" ] \
+        || info "The copy of the database from before is still in ${DATABASE_KEPT}. Remove it once Acumen runs well."
 }
 
 show_summary() {
@@ -1535,6 +1692,7 @@ main() {
     fi
 
     step "Directories"
+    check_database
     create_metadata_image
     prepare_directories
     enter_work_folder
@@ -1543,6 +1701,7 @@ main() {
     pull_images
 
     step "Settings"
+    plan_database_move
     save_llm_settings
     install_host_service
     write_compose_file

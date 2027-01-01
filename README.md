@@ -34,7 +34,7 @@ With yes, it goes on with:
 3. **Directories**: it makes the folders in `PRODUCT_HOME` and, if asked for, the metadata image.
 4. **Images**: it pulls the images.
 5. **Settings**: it writes the settings and `compose.yaml`, sets up [the host service](#the-host-service), and gives each folder to [the container that writes to it](#who-owns-the-files).
-6. **Containers**: it starts the containers, checks the language model and lists what is installed.
+6. **Containers**: it stops the running containers, moves the database if it is still in [its old folder](#where-the-database-is), starts the containers, checks the language model and lists what is installed.
 
 With no, step 3 is **Settings**, the last one: it only changes the settings, see [Changing the settings without an upgrade](#changing-the-settings-without-an-upgrade).
 
@@ -114,14 +114,23 @@ Other settings can be added by hand; acumen-ms and the installer leave them as t
 
 If the web page cannot be reached at the port that was set, put another port in `etc/ms/settings.json`, or remove the line for the default, 38443, and restart acumen-ms.
 
+### Where the database is
+
+The database is in `pgdata` in `PRODUCT_HOME`, apart from the pictures, videos and recordings in `metadata`. Until January 2027 it was in `metadata/pgdata`. The next upgrade moves it, while the containers are stopped:
+
+- Where both folders are on the same disk, this takes a moment. Otherwise the installer copies the database and checks the copy, which can take minutes. The old one stays as `metadata/pgdata.old`; remove it once Acumen runs well.
+- The disk of `PRODUCT_HOME` needs room for the database and 5 GB more. Without it, the installer says so and goes on with the database where it is. The next run tries again.
+- A link stays at `metadata/pgdata`, so that older versions and older installers still find the database. Leave it there.
+- To have the database on a disk of its own, stop the containers, move `pgdata` there and put a link to it in its place. The installer keeps such a link.
+
 ### Who owns the files
 
 Each folder in `PRODUCT_HOME` belongs to the user of the container that writes to it. Other users of the machine can read most files but change none, so use `sudo` to edit one:
 
 | Folder or file | Owner |
 |---|---|
-| `etc`, `logs`, `models`, and in `metadata`: `videos`, `snapshots`, `floorplans`, `maps` | acumen-ms (user 61001) |
-| `metadata/pgdata`, the database | TimescaleDB (user 1000); nobody else can read it |
+| `etc`, `logs`, `models`, and in `metadata`: `videos`, `snapshots` | acumen-ms (user 61001) |
+| `pgdata`, the database | TimescaleDB (user 1000); nobody else can read it |
 | `metadata/media`, the pictures, and `metadata/recordings` | root: acumen-as and acumen-ss run as root |
 | `compose.yaml`, `install.sh` | root |
 
